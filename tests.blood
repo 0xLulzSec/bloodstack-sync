@@ -1,0 +1,374 @@
+namespace bloodstack_sync
+
+test "lamport tick and observe" {
+    let c = Lamport.new()
+    assert c.now() == 0
+    assert c.tick() == 1
+    assert c.tick() == 2
+    assert c.observe(10) == 10
+    assert c.observe(3) == 10
+    assert c.tick() == 11
+}
+
+test "vector clock tick merge and compare" {
+    let a = VectorClock.new()
+    assert a.get("node-a") == 0
+    assert a.tick("node-a") == 1
+    assert a.tick("node-a") == 2
+    let b = VectorClock.new()
+    let _ = b.tick("node-b")
+    assert a.compare(b) is .Concurrent
+    assert a.is_concurrent(b)
+    let merged = a.clone_clock()
+    merged.merge(b)
+    assert merged.get("node-a") == 2
+    assert merged.get("node-b") == 1
+    assert merged.compare(a) is .After
+    assert a.compare(merged) is .Before
+    assert merged.dominates(a)
+    assert merged.compare(merged.clone_clock()) is .Equal
+}
+
+test "vector clock encode decode round trip and validation" {
+    let c = VectorClock.new()
+    let _ = c.tick("node-b")
+    let _ = c.tick("node-a")
+    let _ = c.tick("node-a")
+    assert c.encode() == "node-a=2,node-b=1"
+    let back = VectorClock.decode(c.encode())
+    assert back is .Ok(_)
+    let decoded = match back { .Ok(v) => v, .Err(_) => VectorClock.new() }
+    assert decoded.get("node-a") == 2
+    assert decoded.get("node-b") == 1
+    assert VectorClock.new().encode() == ""
+    assert VectorClock.decode("") is .Ok(_)
+    assert VectorClock.decode("node-a") is .Err(_)
+    assert VectorClock.decode("node-a=x") is .Err(_)
+    assert VectorClock.decode("node-a=0") is .Err(_)
+    assert VectorClock.decode("node-a=1,node-a=2") is .Err(_)
+    assert VectorClock.decode("bad node=1") is .Err(_)
+}
+
+test "node id validation" {
+    assert is_valid_node_id("node-a_1")
+    assert !is_valid_node_id("")
+    assert !is_valid_node_id("has space")
+    assert !is_valid_node_id("has:colon")
+    assert !is_valid_node_id("has=equals")
+}
+
+test "local put get delete and tombstone" {
+    let r = Replica.new("node-a")
+    let op = r.put("title", "hello")
+    assert op.id == "node-a:1"
+    assert op.lamport == 1
+    assert r.get("title") is .Some(_)
+    assert (r.get("title") ?? "") == "hello"
+    assert r.contains("title")
+    assert r.live_count() == 1
+    let del = r.delete("title")
+    assert del.kind is .Delete
+    assert r.get("title") is .None
+    assert !r.contains("title")
+    assert r.live_count() == 0
+    assert r.tombstone_count() == 1
+    assert r.log_len() == 2
+    assert r.keys().len() == 0
+}
+
+test "operation log records every local write in order" {
+    let r = Replica.new("node-a")
+    let _ = r.put("a", "1")
+    let _ = r.put("b", "2")
+    let _ = r.delete("a")
+    let ops = r.log_ops()
+    assert ops.len() == 3
+    assert ops[0].key == "a"
+    assert ops[1].key == "b"
+    assert ops[2].kind is .Delete
+    assert ops[0].seq < ops[1].seq
+    assert ops[1].lamport < ops[2].lamport
+    assert r.has_op("node-a:2")
+    assert !r.has_op("node-a:99")
+}
+
+test "offline queue holds while offline and drains online" {
+    let r = Replica.new("node-a")
+    r.set_online(false)
+    let _ = r.put("a", "1")
+    let _ = r.put("b", "2")
+    assert r.pending_count() == 2
+    assert r.take_outbox().len() == 0
+    assert r.pending_count() == 2
+    r.set_online(true)
+    let drained = r.take_outbox()
+    assert drained.len() == 2
+    assert drained[0].key == "a"
+    assert r.pending_count() == 0
+}
+
+test "outbox ack and requeue after failed send" {
+    let r = Replica.new("node-a")
+    let a = r.put("a", "1")
+    let _ = r.put("b", "2")
+    assert r.ack_outbox([a.id.clone()]) == 1
+    assert r.ack_outbox([a.id.clone()]) == 0
+    assert r.pending_count() == 1
+    let taken = r.take_outbox()
+    assert taken.len() == 1
+    r.requeue_outbox(taken)
+    r.requeue_outbox(taken)
+    assert r.pending_count() == 1
+    assert r.pending_ops()[0].key == "b"
+}
+
+test "remote apply and duplicate detection" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let op = a.put("title", "from-a")
+    assert b.apply(op) is .Applied
+    assert (b.get("title") ?? "") == "from-a"
+    assert b.apply(op) is .Duplicate
+    assert b.log_len() == 1
+    assert b.lamport_now() == 1
+    assert b.clock().get("node-a") == 1
+}
+
+test "last writer wins by lamport regardless of arrival order" {
+    let a = Replica.new("node-a")
+    let first = a.put("k", "first")
+    let second = a.put("k", "second")
+    let b = Replica.new("node-b")
+    assert b.apply(second) is .Applied
+    assert b.apply(first) is .Stale
+    assert (b.get("k") ?? "") == "second"
+    let c = Replica.new("node-c")
+    assert c.apply(first) is .Applied
+    assert c.apply(second) is .Applied
+    assert (c.get("k") ?? "") == "second"
+}
+
+test "tombstone beats older put arriving late" {
+    let a = Replica.new("node-a")
+    let put = a.put("k", "v")
+    let del = a.delete("k")
+    let b = Replica.new("node-b")
+    assert b.apply(del) is .Applied
+    assert b.apply(put) is .Stale
+    assert b.get("k") is .None
+    assert b.tombstone_count() == 1
+}
+
+test "newer put after delete revives key" {
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "v1")
+    let _ = a.delete("k")
+    let _ = a.put("k", "v2")
+    let b = Replica.new("node-b")
+    let stats = b.apply_batch(a.make_batch())
+    assert stats.applied == 3
+    assert (b.get("k") ?? "") == "v2"
+    assert b.tombstone_count() == 0
+}
+
+test "concurrent divergent writes record conflict and converge" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("title", "from-a")
+    let _ = b.put("title", "from-b")
+    // Same lamport on both sides: higher node id wins deterministically.
+    let stats = exchange(mut a, mut b)
+    assert stats.conflicts == 2
+    assert (a.get("title") ?? "") == "from-b"
+    assert (b.get("title") ?? "") == "from-b"
+    assert a.conflict_count() == 1
+    assert b.conflict_count() == 1
+    let conflict = a.conflicts()[0]
+    assert conflict.key == "title"
+    assert conflict.winner_node == "node-b"
+    assert conflict.existing_value == "from-a"
+    assert conflict.incoming_value == "from-b"
+    a.clear_conflicts()
+    assert a.conflict_count() == 0
+}
+
+test "sequential overwrite after sync is not a conflict" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("title", "v1")
+    let _ = exchange(mut a, mut b)
+    let _ = b.put("title", "v2")
+    let stats = exchange(mut a, mut b)
+    assert stats.conflicts == 0
+    assert (a.get("title") ?? "") == "v2"
+    assert a.conflict_count() == 0
+}
+
+test "concurrent delete versus put is a conflict" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "seed")
+    let _ = exchange(mut a, mut b)
+    let _ = a.delete("k")
+    let _ = b.put("k", "edited")
+    let stats = exchange(mut a, mut b)
+    assert stats.conflicts == 2
+    // Both stamps share lamport 2; node-b wins, so the put survives.
+    assert (a.get("k") ?? "") == "edited"
+    assert (b.get("k") ?? "") == "edited"
+    assert a.conflicts()[0].existing_deleted
+}
+
+test "exchange while offline moves nothing" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "v")
+    a.set_online(false)
+    let stats = exchange(mut a, mut b)
+    assert stats.applied == 0
+    assert b.get("k") is .None
+    assert a.pending_count() == 1
+    a.set_online(true)
+    let _ = exchange(mut a, mut b)
+    assert (b.get("k") ?? "") == "v"
+    assert a.pending_count() == 0
+}
+
+test "delta batch sends only unseen operations" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("a", "1")
+    let _ = exchange(mut a, mut b)
+    let _ = a.put("b", "2")
+    let _ = a.put("c", "3")
+    let delta = a.make_delta_batch(b.clock())
+    assert delta.ops.len() == 2
+    assert delta.from == "node-a"
+    let stats = b.apply_batch(delta)
+    assert stats.applied == 2
+    assert stats.duplicates == 0
+    let again = a.make_delta_batch(b.clock())
+    assert again.ops.len() == 0
+}
+
+test "batch JSON round trip preserves operations" {
+    let a = Replica.new("node-a")
+    let _ = a.put_at("title", "héllo \"world\"\nline2", 12345)
+    let _ = a.delete("old")
+    let text = encode_batch(a.make_batch())
+    assert text.contains("\"v\":1")
+    let decoded = decode_batch(text)
+    assert decoded is .Ok(_)
+    let batch = match decoded { .Ok(v) => v, .Err(_) => Batch { from: "x", clock: "", ops: Vec.new<Op>() } }
+    assert batch.from == "node-a"
+    assert batch.ops.len() == 2
+    assert batch.ops[0].value == "héllo \"world\"\nline2"
+    assert batch.ops[0].wall_ms == 12345
+    assert batch.ops[1].kind is .Delete
+    let b = Replica.new("node-b")
+    let _ = b.apply_batch(batch)
+    assert (b.get("title") ?? "") == "héllo \"world\"\nline2"
+}
+
+test "single operation JSON round trip" {
+    let a = Replica.new("node-a")
+    let op = a.put("k", "v")
+    let decoded = decode_op(encode_op(op))
+    assert decoded is .Ok(_)
+    let back = match decoded { .Ok(v) => v, .Err(_) => op }
+    assert back.id == op.id
+    assert back.clock == op.clock
+    assert back.lamport == op.lamport
+}
+
+test "decode rejects malformed batches" {
+    assert decode_batch("not json") is .Err(_)
+    assert decode_batch("{}") is .Err(_)
+    assert decode_batch("{\"v\":2,\"from\":\"node-a\",\"clock\":\"\",\"ops\":[]}") is .Err(_)
+    assert decode_batch("{\"v\":1,\"from\":\"bad node\",\"clock\":\"\",\"ops\":[]}") is .Err(_)
+    assert decode_op("{\"id\":\"node-a:9\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}") is .Err(_)
+    assert decode_op("{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"merge\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}") is .Err(_)
+}
+
+test "state export import restores replica" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("title", "kept")
+    let _ = a.put("gone", "x")
+    let _ = a.delete("gone")
+    let _ = b.put("title", "other")
+    let _ = exchange(mut a, mut b)
+    let _ = a.put("pending", "queued")
+    let restored = Replica.import_state(a.export_state())
+    assert restored is .Ok(_)
+    let r = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert r.node_id() == "node-a"
+    assert (r.get("title") ?? "") == (a.get("title") ?? "")
+    assert r.tombstone_count() == 1
+    assert r.log_len() == a.log_len()
+    assert r.pending_count() == 1
+    assert r.conflict_count() == a.conflict_count()
+    assert r.clock().encode() == a.clock().encode()
+    // Sequence continues without reusing operation ids.
+    let next = r.put("after", "restore")
+    assert !a.has_op(next.id)
+    assert Replica.import_state("nope") is .Err(_)
+}
+
+test "save and load through the filesystem" {
+    provide { std.sys.MemFs } {
+        let a = Replica.new("node-a")
+        let _ = a.put("title", "on disk")
+        a.save("sync-state.json")?
+        let loaded = Replica.load("sync-state.json")?
+        assert (loaded.get("title") ?? "") == "on disk"
+        assert loaded.pending_count() == 1
+    }
+}
+
+test "keys and entries are sorted" {
+    let r = Replica.new("node-a")
+    let _ = r.put("banana", "2")
+    let _ = r.put("apple", "1")
+    let _ = r.put("cherry", "3")
+    let _ = r.delete("banana")
+    let keys = r.keys()
+    assert keys.len() == 2
+    assert keys[0] == "apple"
+    assert keys[1] == "cherry"
+    let entries = r.entries_sorted()
+    assert entries.len() == 3
+    assert entries[1].key == "banana"
+    assert entries[1].deleted
+}
+
+test "tombstone compaction drops old tombstones only" {
+    let r = Replica.new("node-a")
+    let _ = r.put("a", "1")
+    let _ = r.delete("a")
+    let _ = r.put("b", "2")
+    assert r.compact_tombstones(1) == 0
+    assert r.tombstone_count() == 1
+    assert r.compact_tombstones(2) == 1
+    assert r.tombstone_count() == 0
+    assert (r.get("b") ?? "") == "2"
+}
+
+test "three replicas converge after pairwise exchange" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let c = Replica.new("node-c")
+    let _ = a.put("x", "1")
+    let _ = b.put("y", "2")
+    let _ = c.put("z", "3")
+    let _ = exchange(mut a, mut b)
+    let _ = exchange(mut b, mut c)
+    let _ = exchange(mut a, mut c)
+    assert a.keys().len() == 3
+    assert b.keys().len() == 3
+    assert c.keys().len() == 3
+    assert a.clock().encode() == b.clock().encode()
+    assert b.clock().encode() == c.clock().encode()
+    assert (c.get("x") ?? "") == "1"
+    assert (a.get("z") ?? "") == "3"
+}

@@ -1,0 +1,954 @@
+namespace bloodstack_sync
+
+// bloodstack-sync: a local-first sync engine in pure Blood Lang.
+//
+// Each replica owns a key/value register set, an append-only operation
+// log, a vector clock, a Lamport clock, and an offline outbox. Local
+// writes apply immediately (local-first), append an operation to the log,
+// and queue that operation in the outbox until the caller hands it to a
+// transport and acknowledges delivery. Remote operations merge with
+// last-writer-wins: the higher (lamport, node, seq) stamp wins, so every
+// replica that has seen the same operations converges on the same value
+// regardless of arrival order. Deletes leave tombstones so a late,
+// older put cannot resurrect a deleted key.
+//
+// Concurrency is detected with vector clocks: when an incoming operation
+// and the current entry were written without either side having seen the
+// other, and they disagree, the merge records a Conflict (the LWW winner
+// is still applied) so the application can surface or reconcile it.
+//
+// The wire format is JSON (see encode_batch / decode_batch). This package
+// owns no socket and no storage format beyond the JSON state export:
+// the caller moves batches over whatever transport it prefers and stores
+// export_state() wherever it prefers (save/load are thin file wrappers).
+
+// ---------- operation kinds and outcomes ----------
+
+@derive(Copy)
+pub enum OpKind {
+    Put
+    Delete
+}
+
+@derive(Copy)
+pub enum Relation {
+    Equal
+    Before
+    After
+    Concurrent
+}
+
+@derive(Copy)
+pub enum ApplyOutcome {
+    // Incoming operation won and became the current entry.
+    Applied
+    // Operation id was already in the log; nothing changed.
+    Duplicate
+    // A newer entry already covers this key; nothing changed.
+    Stale
+    // Concurrent divergent write; incoming operation won by LWW.
+    ConflictWon
+    // Concurrent divergent write; existing entry kept by LWW.
+    ConflictLost
+}
+
+@derive(Copy)
+pub struct SyncStats {
+    pub applied: u64
+    pub duplicates: u64
+    pub stale: u64
+    pub conflicts: u64
+}
+
+// One operation in the log. `id` is "${node}:${seq}" and is globally
+// unique as long as node ids are unique. `clock` is the writer's vector
+// clock snapshot after ticking for this operation, encoded by
+// VectorClock.encode. `wall_ms` is caller-supplied wall time for display
+// and debugging only; ordering never depends on it.
+pub struct Op {
+    pub id: str
+    pub node: str
+    pub seq: u64
+    pub lamport: u64
+    pub kind: OpKind
+    pub key: str
+    pub value: str
+    pub clock: str
+    pub wall_ms: u64
+}
+
+// The current state of one key. A tombstone has deleted=true and keeps
+// the winning delete's stamp so older puts stay stale.
+pub struct Entry {
+    pub key: str
+    pub value: str
+    pub deleted: bool
+    pub lamport: u64
+    pub node: str
+    pub seq: u64
+    pub clock: str
+}
+
+// A recorded concurrent divergence on one key. The LWW winner is named
+// in winner_node and is the value the replica holds after the merge.
+pub struct Conflict {
+    pub key: str
+    pub existing_value: str
+    pub existing_deleted: bool
+    pub existing_node: str
+    pub incoming_value: str
+    pub incoming_deleted: bool
+    pub incoming_node: str
+    pub winner_node: str
+    pub lamport: u64
+}
+
+// A set of operations plus the sender's clock, ready to encode as JSON
+// and hand to a transport.
+pub struct Batch {
+    pub from: str
+    pub clock: str
+    pub ops: Vec<Op>
+}
+
+// ---------- node ids ----------
+
+// Node ids appear inside operation ids and encoded vector clocks, so
+// they are restricted to letters, digits, '-' and '_'.
+pub fn is_valid_node_id(node: str) -> bool {
+    if node.is_empty() || node.len() > 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= node.len() { break }
+        let b = node.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// ---------- Lamport clock ----------
+
+@derive(Copy)
+pub struct Lamport {
+    pub value: u64
+}
+
+pub fn Lamport.new() -> Lamport {
+    Lamport { value: 0 }
+}
+
+// Advance for a local event; returns the new value.
+pub fn Lamport.tick(mut c: Lamport) -> u64 {
+    c.value = c.value + 1
+    c.value
+}
+
+// Advance past a remote timestamp seen in a received operation.
+pub fn Lamport.observe(mut c: Lamport, remote: u64) -> u64 {
+    if remote > c.value { c.value = remote }
+    c.value
+}
+
+pub fn Lamport.now(c: Lamport) -> u64 {
+    c.value
+}
+
+// ---------- vector clock ----------
+
+pub struct ClockEntry {
+    pub node: str
+    pub count: u64
+}
+
+pub struct VectorClock {
+    pub entries: Vec<ClockEntry>
+}
+
+pub fn VectorClock.new() -> VectorClock {
+    VectorClock { entries: Vec.new<ClockEntry>() }
+}
+
+pub fn VectorClock.get(c: VectorClock, node: str) -> u64 {
+    for e in c.entries {
+        if e.node == node { return e.count }
+    }
+    0
+}
+
+// Increment one node's counter; returns the new count.
+pub fn VectorClock.tick(mut c: VectorClock, node: str) -> u64 {
+    let next = c.get(node) + 1
+    c.set_max(node, next)
+    next
+}
+
+// Raise one node's counter to at least `count`.
+pub fn VectorClock.set_max(mut c: VectorClock, node: str, count: u64) {
+    let out = Vec.new<ClockEntry>()
+    let found = false
+    for e in c.entries {
+        let entry = e.clone()
+        if entry.node == node {
+            found = true
+            if count > entry.count { entry.count = count }
+        }
+        out.push(entry)
+    }
+    if !found && count > 0 {
+        out.push(ClockEntry { node: node.clone(), count: count })
+    }
+    c.entries = out
+}
+
+// Element-wise maximum with another clock (the merge / join operation).
+pub fn VectorClock.merge(mut c: VectorClock, other: VectorClock) {
+    for e in other.entries {
+        c.set_max(e.node, e.count)
+    }
+}
+
+pub fn VectorClock.clone_clock(c: VectorClock) -> VectorClock {
+    let out = VectorClock.new()
+    for e in c.entries {
+        out.entries.push(e.clone())
+    }
+    out
+}
+
+// Causal relation between two clocks: Before means every counter of `c`
+// is <= the matching counter of `other` and at least one is strictly
+// less; Concurrent means each side has seen an event the other has not.
+pub fn VectorClock.compare(c: VectorClock, other: VectorClock) -> Relation {
+    let less = false
+    let greater = false
+    for e in c.entries {
+        let o = other.get(e.node)
+        if e.count < o { less = true }
+        if e.count > o { greater = true }
+    }
+    for e in other.entries {
+        if c.get(e.node) < e.count { less = true }
+    }
+    if less && greater { return .Concurrent }
+    if less { return .Before }
+    if greater { return .After }
+    .Equal
+}
+
+// True when `c` has seen everything `other` has seen.
+pub fn VectorClock.dominates(c: VectorClock, other: VectorClock) -> bool {
+    let r = c.compare(other)
+    r is .After || r is .Equal
+}
+
+pub fn VectorClock.is_concurrent(c: VectorClock, other: VectorClock) -> bool {
+    c.compare(other) is .Concurrent
+}
+
+// Canonical encoding: "node=count" pairs sorted by node, comma-joined.
+// The empty clock encodes as "".
+pub fn VectorClock.encode(c: VectorClock) -> str {
+    let nodes = Vec.new<str>()
+    for e in c.entries {
+        if e.count > 0 { nodes.push(e.node.clone()) }
+    }
+    nodes.sort()
+    let parts = Vec.new<str>()
+    for node in nodes {
+        parts.push("${node}=${c.get(node)}")
+    }
+    std.text.join(parts, ",")
+}
+
+pub fn VectorClock.decode(text: str) -> Result<VectorClock, str> {
+    let clock = VectorClock.new()
+    if text.is_empty() { return .Ok(clock) }
+    for part in text.split(",") {
+        let pair = part.split("=")
+        if pair.len() != 2 { return .Err("bad vector clock entry: ${part}") }
+        if !is_valid_node_id(pair[0]) {
+            return .Err("bad node id in vector clock: ${pair[0]}")
+        }
+        let count = try { std.num.parse_u64(pair[1])? } catch { _ => return .Err("bad count in vector clock: ${part}") }
+        if count == 0 { return .Err("zero count in vector clock: ${part}") }
+        if clock.get(pair[0]) > 0 {
+            return .Err("duplicate node in vector clock: ${pair[0]}")
+        }
+        clock.set_max(pair[0], count)
+    }
+    .Ok(clock)
+}
+
+// ---------- replica ----------
+
+pub struct Replica {
+    node: str
+    seq: u64
+    lamport: u64
+    clock: VectorClock
+    entries: Vec<Entry>
+    log: Vec<Op>
+    outbox: Vec<Op>
+    conflict_log: Vec<Conflict>
+    online: bool
+}
+
+// Create a replica for `node`. Node ids must be unique across replicas
+// that exchange operations; see is_valid_node_id for the allowed shape.
+// A replica starts online; set_online(false) models going offline, which
+// holds the outbox (take_outbox returns nothing) until reconnected.
+pub fn Replica.new(node: str) -> Replica {
+    Replica {
+        node: node.clone(),
+        seq: 0,
+        lamport: 0,
+        clock: VectorClock.new(),
+        entries: Vec.new<Entry>(),
+        log: Vec.new<Op>(),
+        outbox: Vec.new<Op>(),
+        conflict_log: Vec.new<Conflict>(),
+        online: true,
+    }
+}
+
+pub fn Replica.node_id(r: Replica) -> str {
+    r.node.clone()
+}
+
+pub fn Replica.lamport_now(r: Replica) -> u64 {
+    r.lamport
+}
+
+pub fn Replica.clock(r: Replica) -> VectorClock {
+    r.clock.clone_clock()
+}
+
+pub fn Replica.is_online(r: Replica) -> bool {
+    r.online
+}
+
+pub fn Replica.set_online(mut r: Replica, online: bool) {
+    r.online = online
+}
+
+// ---------- local writes ----------
+
+priv fn Replica.write(mut r: Replica, kind: OpKind, key: str, value: str, wall_ms: u64) -> Op {
+    r.seq = r.seq + 1
+    r.lamport = r.lamport + 1
+    let _ = r.clock.tick(r.node)
+    let op = Op {
+        id: "${r.node}:${r.seq}",
+        node: r.node.clone(),
+        seq: r.seq,
+        lamport: r.lamport,
+        kind: kind,
+        key: key.clone(),
+        value: value.clone(),
+        clock: r.clock.encode(),
+        wall_ms: wall_ms,
+    }
+    r.log.push(op.clone())
+    r.outbox.push(op.clone())
+    r.install(op)
+    op
+}
+
+// Write a key locally. Applies immediately, appends to the operation
+// log, and queues the operation in the offline outbox. Returns the op.
+pub fn Replica.put(mut r: Replica, key: str, value: str) -> Op {
+    r.write(.Put, key, value, 0)
+}
+
+pub fn Replica.put_at(mut r: Replica, key: str, value: str, wall_ms: u64) -> Op {
+    r.write(.Put, key, value, wall_ms)
+}
+
+// Delete a key locally, leaving a tombstone. Deleting an absent key
+// still records the tombstone so concurrent older puts lose to it.
+pub fn Replica.delete(mut r: Replica, key: str) -> Op {
+    r.write(.Delete, key, "", 0)
+}
+
+pub fn Replica.delete_at(mut r: Replica, key: str, wall_ms: u64) -> Op {
+    r.write(.Delete, key, "", wall_ms)
+}
+
+// Install an operation as the current entry for its key, replacing any
+// previous entry. Callers decide first whether the operation wins.
+priv fn Replica.install(mut r: Replica, op: Op) {
+    let entry = Entry {
+        key: op.key.clone(),
+        value: op.value.clone(),
+        deleted: op.kind is .Delete,
+        lamport: op.lamport,
+        node: op.node.clone(),
+        seq: op.seq,
+        clock: op.clock.clone(),
+    }
+    let out = Vec.new<Entry>()
+    let found = false
+    for e in r.entries {
+        if e.key == op.key {
+            found = true
+            out.push(entry.clone())
+        } else {
+            out.push(e.clone())
+        }
+    }
+    if !found { out.push(entry) }
+    r.entries = out
+}
+
+// ---------- reads ----------
+
+pub fn Replica.entry(r: Replica, key: str) -> Option<Entry> {
+    for e in r.entries {
+        if e.key == key { return .Some(e.clone()) }
+    }
+    .None
+}
+
+// Current live value for a key, or None when absent or tombstoned.
+pub fn Replica.get(r: Replica, key: str) -> Option<str> {
+    for e in r.entries {
+        if e.key == key {
+            if e.deleted { return .None }
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Replica.contains(r: Replica, key: str) -> bool {
+    r.get(key) is .Some(_)
+}
+
+// All entries including tombstones, sorted by key.
+pub fn Replica.entries_sorted(r: Replica) -> Vec<Entry> {
+    let keys = Vec.new<str>()
+    for e in r.entries { keys.push(e.key.clone()) }
+    keys.sort()
+    let out = Vec.new<Entry>()
+    for key in keys {
+        let found = r.entry(key)
+        if found is .Some(_) {
+            out.push(found ?? r.entries[0].clone())
+        }
+    }
+    out
+}
+
+// Live (non-tombstoned) keys, sorted.
+pub fn Replica.keys(r: Replica) -> Vec<str> {
+    let out = Vec.new<str>()
+    for e in r.entries {
+        if !e.deleted { out.push(e.key.clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn Replica.live_count(r: Replica) -> u64 {
+    let n: u64 = 0
+    for e in r.entries {
+        if !e.deleted { n = n + 1 }
+    }
+    n
+}
+
+pub fn Replica.tombstone_count(r: Replica) -> u64 {
+    let n: u64 = 0
+    for e in r.entries {
+        if e.deleted { n = n + 1 }
+    }
+    n
+}
+
+// ---------- operation log ----------
+
+pub fn Replica.log_len(r: Replica) -> u64 {
+    r.log.len()
+}
+
+pub fn Replica.log_ops(r: Replica) -> Vec<Op> {
+    let out = Vec.new<Op>()
+    for op in r.log { out.push(op.clone()) }
+    out
+}
+
+pub fn Replica.has_op(r: Replica, id: str) -> bool {
+    for op in r.log {
+        if op.id == id { return true }
+    }
+    false
+}
+
+// Operations a peer with `peer_clock` has not seen yet: every logged op
+// whose per-node seq is past the peer's counter for that node. This is
+// the delta a sync round sends instead of the whole log.
+pub fn Replica.ops_since(r: Replica, peer_clock: VectorClock) -> Vec<Op> {
+    let out = Vec.new<Op>()
+    for op in r.log {
+        if op.seq > peer_clock.get(op.node) {
+            out.push(op.clone())
+        }
+    }
+    out
+}
+
+// ---------- offline outbox ----------
+
+pub fn Replica.pending_count(r: Replica) -> u64 {
+    r.outbox.len()
+}
+
+pub fn Replica.pending_ops(r: Replica) -> Vec<Op> {
+    let out = Vec.new<Op>()
+    for op in r.outbox { out.push(op.clone()) }
+    out
+}
+
+// Take queued operations for delivery. While offline this returns an
+// empty list and the queue is held; while online it drains the queue.
+// The caller owns delivery from here: if delivery fails, requeue the
+// operations with requeue_outbox, or keep them until ack_outbox instead
+// of taking them (see make_batch).
+pub fn Replica.take_outbox(mut r: Replica) -> Vec<Op> {
+    if !r.online { return Vec.new<Op>() }
+    let out = r.pending_ops()
+    r.outbox = Vec.new<Op>()
+    out
+}
+
+// Put operations back at the front of the outbox after a failed send,
+// skipping any already queued.
+pub fn Replica.requeue_outbox(mut r: Replica, ops: Vec<Op>) {
+    let out = Vec.new<Op>()
+    for op in ops {
+        let queued = false
+        for q in r.outbox {
+            if q.id == op.id { queued = true }
+        }
+        for q in out {
+            if q.id == op.id { queued = true }
+        }
+        if !queued { out.push(op.clone()) }
+    }
+    for q in r.outbox { out.push(q.clone()) }
+    r.outbox = out
+}
+
+// Acknowledge delivered operations by id; returns how many were removed.
+pub fn Replica.ack_outbox(mut r: Replica, ids: Vec<str>) -> u64 {
+    let out = Vec.new<Op>()
+    let removed: u64 = 0
+    for op in r.outbox {
+        if ids.contains(op.id) {
+            removed = removed + 1
+        } else {
+            out.push(op.clone())
+        }
+    }
+    r.outbox = out
+    removed
+}
+
+// ---------- merge ----------
+
+// LWW stamp order: higher lamport wins, then higher node id, then
+// higher per-node seq. Total and deterministic on every replica.
+priv fn stamp_wins(op: Op, entry: Entry) -> bool {
+    if op.lamport != entry.lamport { return op.lamport > entry.lamport }
+    if op.node != entry.node { return entry.node < op.node }
+    op.seq > entry.seq
+}
+
+priv fn Replica.record_conflict(mut r: Replica, entry: Entry, op: Op, incoming_won: bool) {
+    r.conflict_log.push(Conflict {
+        key: op.key.clone(),
+        existing_value: entry.value.clone(),
+        existing_deleted: entry.deleted,
+        existing_node: entry.node.clone(),
+        incoming_value: op.value.clone(),
+        incoming_deleted: op.kind is .Delete,
+        incoming_node: op.node.clone(),
+        winner_node: if incoming_won { op.node.clone() } else { entry.node.clone() },
+        lamport: if op.lamport > entry.lamport { op.lamport } else { entry.lamport },
+    })
+}
+
+// Merge one remote (or replayed) operation. Idempotent: re-applying an
+// operation already in the log is a Duplicate and changes nothing.
+// Every new operation joins the log and advances both clocks, even when
+// it loses LWW, so later deltas and conflict checks stay correct.
+pub fn Replica.apply(mut r: Replica, op: Op) -> ApplyOutcome {
+    if r.has_op(op.id) { return .Duplicate }
+    r.log.push(op.clone())
+    if op.lamport > r.lamport { r.lamport = op.lamport }
+    let op_clock = match VectorClock.decode(op.clock) {
+        .Ok(c) => c,
+        .Err(_) => VectorClock.new(),
+    }
+    r.clock.merge(op_clock)
+    r.clock.set_max(op.node, op.seq)
+    if op.node == r.node && op.seq > r.seq { r.seq = op.seq }
+
+    let current = r.entry(op.key)
+    if current is .None {
+        r.install(op)
+        return .Applied
+    }
+    let entry = current ?? r.entries[0].clone()
+    let incoming_deleted = op.kind is .Delete
+    let diverges = entry.deleted != incoming_deleted
+        || (!incoming_deleted && entry.value != op.value)
+    let entry_clock = match VectorClock.decode(entry.clock) {
+        .Ok(c) => c,
+        .Err(_) => VectorClock.new(),
+    }
+    let concurrent = entry.node != op.node
+        && op_clock.is_concurrent(entry_clock)
+    let wins = stamp_wins(op, entry)
+    if concurrent && diverges {
+        r.record_conflict(entry, op, wins)
+        if wins {
+            r.install(op)
+            return .ConflictWon
+        }
+        return .ConflictLost
+    }
+    if wins {
+        r.install(op)
+        return .Applied
+    }
+    .Stale
+}
+
+pub fn Replica.apply_batch(mut r: Replica, batch: Batch) -> SyncStats {
+    let stats = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0 }
+    for op in batch.ops {
+        let outcome = r.apply(op)
+        if outcome is .Applied { stats.applied = stats.applied + 1 }
+        if outcome is .Duplicate { stats.duplicates = stats.duplicates + 1 }
+        if outcome is .Stale { stats.stale = stats.stale + 1 }
+        if outcome is .ConflictWon {
+            stats.applied = stats.applied + 1
+            stats.conflicts = stats.conflicts + 1
+        }
+        if outcome is .ConflictLost {
+            stats.stale = stats.stale + 1
+            stats.conflicts = stats.conflicts + 1
+        }
+    }
+    stats
+}
+
+// One bidirectional sync round between two replicas in the same process:
+// each side sends the operations the other has not seen (by vector
+// clock), and delivered own operations leave the sender's outbox. When
+// either side is offline nothing moves and zero stats are returned.
+// Returns combined stats for both directions. Network transports do the
+// same exchange with make_delta_batch / encode_batch / decode_batch.
+pub fn exchange(mut a: Replica, mut b: Replica) -> SyncStats {
+    let total = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0 }
+    if !a.online || !b.online { return total }
+    let to_b = a.make_delta_batch(b.clock())
+    let to_a = b.make_delta_batch(a.clock())
+    let sb = b.apply_batch(to_b)
+    let sa = a.apply_batch(to_a)
+    let ack_a = Vec.new<str>()
+    for op in to_b.ops {
+        if op.node == a.node { ack_a.push(op.id.clone()) }
+    }
+    let _ = a.ack_outbox(ack_a)
+    let ack_b = Vec.new<str>()
+    for op in to_a.ops {
+        if op.node == b.node { ack_b.push(op.id.clone()) }
+    }
+    let _ = b.ack_outbox(ack_b)
+    total.applied = sa.applied + sb.applied
+    total.duplicates = sa.duplicates + sb.duplicates
+    total.stale = sa.stale + sb.stale
+    total.conflicts = sa.conflicts + sb.conflicts
+    total
+}
+
+// ---------- conflicts ----------
+
+pub fn Replica.conflicts(r: Replica) -> Vec<Conflict> {
+    let out = Vec.new<Conflict>()
+    for c in r.conflict_log { out.push(c.clone()) }
+    out
+}
+
+pub fn Replica.conflict_count(r: Replica) -> u64 {
+    r.conflict_log.len()
+}
+
+pub fn Replica.clear_conflicts(mut r: Replica) {
+    r.conflict_log = Vec.new<Conflict>()
+}
+
+// ---------- batches ----------
+
+// Batch of queued outbox operations (not drained; ack after delivery).
+pub fn Replica.make_batch(r: Replica) -> Batch {
+    Batch { from: r.node.clone(), clock: r.clock.encode(), ops: r.pending_ops() }
+}
+
+// Batch of every logged operation the peer has not seen, by its clock.
+pub fn Replica.make_delta_batch(r: Replica, peer_clock: VectorClock) -> Batch {
+    Batch { from: r.node.clone(), clock: r.clock.encode(), ops: r.ops_since(peer_clock) }
+}
+
+// ---------- tombstone compaction ----------
+
+// Drop tombstones stamped at or before `before_lamport`. Only safe once
+// every replica that might still send older operations has synced past
+// that point; dropping earlier lets a late older put resurrect the key.
+// Returns how many tombstones were dropped. The operation log is kept.
+pub fn Replica.compact_tombstones(mut r: Replica, before_lamport: u64) -> u64 {
+    let out = Vec.new<Entry>()
+    let dropped: u64 = 0
+    for e in r.entries {
+        if e.deleted && e.lamport <= before_lamport {
+            dropped = dropped + 1
+        } else {
+            out.push(e.clone())
+        }
+    }
+    r.entries = out
+    dropped
+}
+
+// ---------- JSON wire format ----------
+
+@derive(std.Json)
+priv struct OpWire {
+    id: str,
+    node: str,
+    seq: u64,
+    lamport: u64,
+    kind: str,
+    key: str,
+    value: str,
+    clock: str,
+    wall_ms: u64,
+}
+
+@derive(std.Json)
+priv struct BatchWire {
+    v: u64,
+    from: str,
+    clock: str,
+    ops: Vec<OpWire>,
+}
+
+@derive(std.Json)
+priv struct ConflictWire {
+    key: str,
+    existing_value: str,
+    existing_deleted: bool,
+    existing_node: str,
+    incoming_value: str,
+    incoming_deleted: bool,
+    incoming_node: str,
+    winner_node: str,
+    lamport: u64,
+}
+
+@derive(std.Json)
+priv struct StateWire {
+    v: u64,
+    node: str,
+    seq: u64,
+    lamport: u64,
+    clock: str,
+    online: bool,
+    ops: Vec<OpWire>,
+    outbox_ids: Vec<str>,
+    conflicts: Vec<ConflictWire>,
+}
+
+priv fn op_to_wire(op: Op) -> OpWire {
+    OpWire {
+        id: op.id.clone(),
+        node: op.node.clone(),
+        seq: op.seq,
+        lamport: op.lamport,
+        kind: if op.kind is .Delete { "delete" } else { "put" },
+        key: op.key.clone(),
+        value: op.value.clone(),
+        clock: op.clock.clone(),
+        wall_ms: op.wall_ms,
+    }
+}
+
+priv fn op_from_wire(w: OpWire) -> Result<Op, str> {
+    if !is_valid_node_id(w.node) { return .Err("bad node id in operation: ${w.node}") }
+    if w.seq == 0 { return .Err("operation seq must be at least 1") }
+    if w.id != "${w.node}:${w.seq}" { return .Err("operation id does not match node and seq: ${w.id}") }
+    if w.key.is_empty() { return .Err("operation key is empty") }
+    if w.kind != "put" && w.kind != "delete" {
+        return .Err("unknown operation kind: ${w.kind}")
+    }
+    let clock = VectorClock.decode(w.clock)
+    if clock is .Err(_) {
+        return .Err(match clock { .Err(m) => m, .Ok(_) => "bad clock" })
+    }
+    .Ok(Op {
+        id: w.id.clone(),
+        node: w.node.clone(),
+        seq: w.seq,
+        lamport: w.lamport,
+        kind: if w.kind == "delete" { .Delete } else { .Put },
+        key: w.key.clone(),
+        value: w.value.clone(),
+        clock: w.clock.clone(),
+        wall_ms: w.wall_ms,
+    })
+}
+
+pub fn encode_op(op: Op) -> str {
+    std.json.encode<OpWire>(op_to_wire(op))
+}
+
+pub fn decode_op(text: str) -> Result<Op, str> {
+    let wire = try { std.json.decode<OpWire>(text)? } catch { _ => return .Err("operation is not valid sync JSON") }
+    op_from_wire(wire)
+}
+
+// Encode a batch as one JSON document:
+// {"v":1,"from":"node-a","clock":"node-a=3","ops":[...]}
+pub fn encode_batch(batch: Batch) -> str {
+    let ops = Vec.new<OpWire>()
+    for op in batch.ops { ops.push(op_to_wire(op)) }
+    std.json.encode<BatchWire>(BatchWire {
+        v: 1,
+        from: batch.from.clone(),
+        clock: batch.clock.clone(),
+        ops: ops,
+    })
+}
+
+pub fn decode_batch(text: str) -> Result<Batch, str> {
+    let wire = try { std.json.decode<BatchWire>(text)? } catch { _ => return .Err("batch is not valid sync JSON") }
+    if wire.v != 1 { return .Err("unsupported batch version: ${wire.v}") }
+    if !is_valid_node_id(wire.from) { return .Err("bad sender node id: ${wire.from}") }
+    let clock = VectorClock.decode(wire.clock)
+    if clock is .Err(_) {
+        return .Err(match clock { .Err(m) => m, .Ok(_) => "bad clock" })
+    }
+    let ops = Vec.new<Op>()
+    for w in wire.ops {
+        let op = op_from_wire(w)
+        if op is .Err(_) {
+            return .Err(match op { .Err(m) => m, .Ok(_) => "bad operation" })
+        }
+        ops.push(match op { .Ok(o) => o.clone(), .Err(_) => ops[0].clone() })
+    }
+    .Ok(Batch { from: wire.from.clone(), clock: wire.clock.clone(), ops: ops })
+}
+
+// ---------- state export / import ----------
+
+// Serialize the full replica state (operation log, outbox membership,
+// conflicts, clocks) as one JSON document the caller can store anywhere.
+// Entries are rebuilt by replaying the log on import.
+pub fn Replica.export_state(r: Replica) -> str {
+    let ops = Vec.new<OpWire>()
+    for op in r.log { ops.push(op_to_wire(op)) }
+    let outbox_ids = Vec.new<str>()
+    for op in r.outbox { outbox_ids.push(op.id.clone()) }
+    let conflicts = Vec.new<ConflictWire>()
+    for c in r.conflict_log {
+        conflicts.push(ConflictWire {
+            key: c.key.clone(),
+            existing_value: c.existing_value.clone(),
+            existing_deleted: c.existing_deleted,
+            existing_node: c.existing_node.clone(),
+            incoming_value: c.incoming_value.clone(),
+            incoming_deleted: c.incoming_deleted,
+            incoming_node: c.incoming_node.clone(),
+            winner_node: c.winner_node.clone(),
+            lamport: c.lamport,
+        })
+    }
+    std.json.encode<StateWire>(StateWire {
+        v: 1,
+        node: r.node.clone(),
+        seq: r.seq,
+        lamport: r.lamport,
+        clock: r.clock.encode(),
+        online: r.online,
+        ops: ops,
+        outbox_ids: outbox_ids,
+        conflicts: conflicts,
+    })
+}
+
+pub fn Replica.import_state(text: str) -> Result<Replica, str> {
+    let wire = try { std.json.decode<StateWire>(text)? } catch { _ => return .Err("state is not valid sync JSON") }
+    if wire.v != 1 { return .Err("unsupported state version: ${wire.v}") }
+    if !is_valid_node_id(wire.node) { return .Err("bad node id in state: ${wire.node}") }
+    let r = Replica.new(wire.node)
+    for w in wire.ops {
+        let decoded = op_from_wire(w)
+        if decoded is .Err(_) {
+            return .Err(match decoded { .Err(m) => m, .Ok(_) => "bad operation" })
+        }
+        let op = match decoded { .Ok(o) => o, .Err(_) => r.log[0].clone() }
+        let _ = r.apply(op)
+    }
+    // Replay may have recorded conflicts again; the stored list is the
+    // authoritative history, so restore it exactly.
+    r.conflict_log = Vec.new<Conflict>()
+    for c in wire.conflicts {
+        r.conflict_log.push(Conflict {
+            key: c.key.clone(),
+            existing_value: c.existing_value.clone(),
+            existing_deleted: c.existing_deleted,
+            existing_node: c.existing_node.clone(),
+            incoming_value: c.incoming_value.clone(),
+            incoming_deleted: c.incoming_deleted,
+            incoming_node: c.incoming_node.clone(),
+            winner_node: c.winner_node.clone(),
+            lamport: c.lamport,
+        })
+    }
+    r.outbox = Vec.new<Op>()
+    for id in wire.outbox_ids {
+        for op in r.log {
+            if op.id == id { r.outbox.push(op.clone()) }
+        }
+    }
+    if wire.seq > r.seq { r.seq = wire.seq }
+    if wire.lamport > r.lamport { r.lamport = wire.lamport }
+    let clock = VectorClock.decode(wire.clock)
+    if clock is .Ok(_) {
+        r.clock.merge(match clock { .Ok(c) => c, .Err(_) => VectorClock.new() })
+    }
+    r.online = wire.online
+    .Ok(r)
+}
+
+// ---------- file wrappers ----------
+
+// Store export_state() at `path`, replacing any previous state file.
+pub fn Replica.save(r: Replica, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, r.export_state())?
+}
+
+// Load a replica previously written by save(). A state file that is not
+// valid sync JSON is reported as Malformed.
+pub fn Replica.load(path: str) -> Replica needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    match Replica.import_state(text) {
+        .Ok(r) => r,
+        .Err(_) => fail std.Malformed { at: 0 },
+    }
+}
