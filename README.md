@@ -102,13 +102,21 @@ never depends on.
   writes): node-id shape, `id` matching `node:seq`, seq/lamport within
   bounds, lamport at least seq, key/value size limits, delete carrying
   an empty value, and a clock snapshot containing exactly `node=seq`
-  with no count above lamport, and the clock string must be in
+  with every other node's count strictly below lamport (an honest
+  observer ticks past what it claims), and the clock string must be in
   canonical form (sorted, no zero-padding), so one semantic operation
   has exactly one encoding and honest redelivery is always
   `Duplicate`, never a fork. `apply` additionally bounds lamport
   drift and seq gap relative to the receiving replica, so one crafted
   operation cannot claim another node's frontier, win every key
-  forever, or exhaust the local seq/lamport counters. An operation's
+  forever, or exhaust the local seq/lamport counters. An operation
+  authored under the receiving replica's own effective id is
+  accepted live only as the next contiguous seq: adopting a
+  claimed own-id seq ahead of a gap would let one crafted
+  operation jump the local counter past every fresh peer's gap
+  bound and brick local writes, so it is rejected retryably and
+  applies once its predecessors arrive (delta sync offers them).
+  An operation's
   clock snapshot and a batch's header clock are never merged into the
   local frontier — only operations actually held advance it. Invalid
   operations are `Rejected` with no state change; drift/gap rejections
@@ -145,7 +153,10 @@ caller confirms delivery:
 - `take_outbox()` drains it for delivery — but returns nothing while
   the replica is offline (`set_online(false)`), holding the queue
   until reconnect. `requeue_outbox(ops)` puts operations back after a
-  failed send, without duplicating any already queued.
+  failed send, without duplicating any already queued; only this
+  replica's own held operations requeue — a foreign, unheld, or
+  fork-variant operation is refused instead of wedging `pending`
+  (exchange acks only own delivered operations).
 - `make_batch()` snapshots the queue without draining it;
   `ack_outbox(ids)` removes delivered operations by id.
 - `exchange(mut a, mut b)` runs one bidirectional round between two
@@ -170,7 +181,14 @@ by commas (`""` when empty) via `VectorClock.encode` / `decode`.
 Decoding runs the same `validate_op` checks as `apply` (plus version
 and operation kind) and returns `Err` with a reason instead of
 guessing, so wire and in-process delivery accept exactly the same
-operations.
+operations. `decode_batch` is strict — one invalid operation
+rejects the whole document, which is what signed batches need.
+For unsigned delivery, `decode_batch_partial(text)` returns a
+`PartialBatch { batch, rejected }`: header/version/sender/clock
+and size bounds still fail closed whole, but an individually
+invalid operation is counted and skipped, so one poison operation
+cannot head-of-line block the valid operations around it; apply
+the result with `apply_batch`.
 
 A network sync round is: ask the peer for its clock, send
 `encode_batch(make_delta_batch(peer_clock))`, decode and `apply_batch`
@@ -530,7 +548,14 @@ drop observability.
 - At most `max_clock_entries()` (1024) distinct operation authors
   (including the local effective id) can be held live; a new author
   past the bound is rejected so causal snapshots and batch headers
-  stay decodable. Larger deployments shard by replica set.
+  stay decodable. Slots are reserved for the local id and for
+  declared members not yet seen, so unknown authors arriving first
+  under open membership cannot fill the bound and lock legitimate
+  members out (declare membership before accepting peer traffic;
+  authors already held are never evicted). `declare_members`
+  likewise caps the final set including the auto-added local id
+  at `max_members()` (1024). Larger deployments shard by replica
+  set.
 - No transport or encryption. Unsigned batches are plain JSON and any
   peer that can deliver one can write well-formed operations;
   validation bounds the damage a crafted operation can do to clocks

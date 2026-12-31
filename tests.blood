@@ -617,24 +617,34 @@ test "own node poison does not exhaust local seq or lamport" {
     assert r.frontier("node-a") == 1
 }
 
-test "own operations ahead of a gap continue seq without frontier jump" {
+test "own operations ahead of a gap are rejected until predecessors arrive" {
+    // Reversed for SYNC-01: this test previously asserted that a
+    // clone receiving its own seq 5 first adopts seq 5 and mints
+    // seq 6. An unsigned own-id claim is indistinguishable from a
+    // crafted one, and adopting it at the gap bound bricks local
+    // writes permanently, so own-id operations ahead of the next
+    // contiguous seq are now rejected retryably. Legitimate
+    // recovery is unaffected through delta sync, which offers the
+    // missing predecessors; once they land, the held-back
+    // operation applies and seq continues from it.
     let a = Replica.new("node-a")
     let op1 = a.put("k1", "v1")
     let op2 = a.put("k2", "v2")
     let op3 = a.put("k3", "v3")
     let op4 = a.put("k4", "v4")
     let op5 = a.put("k5", "v5")
-    // A restored clone of node-a receives its own seq 5 first.
     let clone = Replica.new("node-a")
-    assert clone.apply(op5) is .Applied
+    assert clone.apply(op5) is .Rejected
     assert clone.frontier("node-a") == 0
-    let op6 = clone.put("k6", "v6")
-    assert op6.id == "node-a:6"
-    assert op6.clock.contains("node-a=6")
-    assert clone.frontier("node-a") == 0
+    assert clone.log_len() == 0
     for op in [op1, op2, op3, op4] {
         assert clone.apply(op) is .Applied
     }
+    assert clone.apply(op5) is .Applied
+    assert clone.frontier("node-a") == 5
+    let op6 = clone.put("k6", "v6")
+    assert op6.id == "node-a:6"
+    assert op6.clock.contains("node-a=6")
     assert clone.frontier("node-a") == 6
     assert clone.log_len() == 6
 }
@@ -1252,23 +1262,28 @@ test "fork equivocation is recorded and exchange detects it" {
     assert p.apply(fork) is .Rejected
     assert p.fork_count() == 1
     // A rejected own operation is not acked out of the outbox.
+    // (This section previously minted the rejected operation by
+    // adopting a crafted own-id seq=1048576 jump; that adoption is
+    // exactly the SYNC-01 brick and is now rejected -- see the
+    // own-id seq jump test below. The ack path is exercised here
+    // with a lamport-drift rejection instead.)
     let sender = Replica.new("node-a")
     let claimed = crafted("node-a", 1048576, 1048576, "x", "claimed", "node-a=1048576")
-    assert sender.apply(claimed) is .Applied
+    assert sender.apply(claimed) is .Rejected
+    let foreign = crafted("node-x", 1, 1048576, "x", "far", "node-x=1")
+    assert sender.apply(foreign) is .Applied
     let own = sender.put("k", "mine")
-    assert own.id == "node-a:1048577"
-    let own2 = sender.put("k2", "mine2")
-    assert own2.id == "node-a:1048578"
-    assert sender.pending_count() == 2
+    assert own.id == "node-a:1"
+    assert own.lamport == 1048577
+    assert sender.pending_count() == 1
     let peer = Replica.new("node-b")
-    let genuine = crafted("node-a", 1, 1, "x", "genuine", "node-a=1")
-    assert peer.apply(genuine) is .Applied
-    // The peer rejects the own operation (seq gap past its
-    // frontier), so exchange must not ack it out of the outbox.
+    // The peer rejects the own operation (lamport past its
+    // batch-start drift ceiling), so exchange must not ack it
+    // out of the outbox.
     let round = exchange(mut sender, mut peer)
     assert round.rejected >= 1
     assert sender.pending_count() == 1
-    assert sender.pending_ops()[0].id == "node-a:1048578"
+    assert sender.pending_ops()[0].id == "node-a:1"
 }
 
 test "ack forgery cannot prune gc summary or inflate self stability" {
@@ -2451,4 +2466,155 @@ test "r5 conflict cap loss is observable" {
     assert restored is .Ok(_)
     let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-y") }
     assert back.conflicts_dropped() == 7
+}
+
+// ---------- audit 2026-12-31: SYNC-01/05/07 + membership Sybil ----------
+
+test "sync01 own-id seq jump cannot brick local writes" {
+    // Exact ticket trigger: fresh victim, one crafted op authored
+    // under the victim's own id at the gap/drift bound.
+    let victim = Replica.new("victim")
+    let crafted_op = crafted("victim", 1048576, 1048576, "k", "pwn", "victim=1048576")
+    assert victim.apply_checked(crafted_op) is .Err(_)
+    assert victim.log_len() == 0
+    assert victim.frontier("victim") == 0
+    // Local write still mints seq 1 and a fresh peer accepts it.
+    let own = victim.put("k", "mine")
+    assert own.id == "victim:1"
+    let peer = Replica.new("node-b")
+    assert peer.apply(own) is .Applied
+    assert (peer.get("k") ?? "") == "mine"
+    // A smaller own-id jump is refused too, retryably: seq 3
+    // before seq 2 is rejected, then applies once seq 2 lands.
+    let third = crafted("victim", 3, 3, "k3", "v3", "victim=3")
+    assert victim.apply(third) is .Rejected
+    let second = crafted("victim", 2, 2, "k2", "v2", "victim=2")
+    assert victim.apply(second) is .Applied
+    assert victim.apply(third) is .Applied
+    let next = victim.put("k4", "v4")
+    assert next.id == "victim:4"
+}
+
+test "sync05 poison op does not block partial batch decode" {
+    let good1 = crafted("node-a", 1, 1, "a", "1", "node-a=1")
+    // Invalid: clock claims node-a=2 for seq 1.
+    let poison = crafted("node-a", 2, 2, "b", "2", "node-a=99")
+    let good2 = crafted("node-a", 3, 3, "c", "3", "node-a=3")
+    let text = encode_batch(Batch {
+        from: "node-a", clock: "node-a=3", ops: [good1, poison, good2],
+    })
+    // Strict decode (signed path) still rejects whole.
+    assert decode_batch(text) is .Err(_)
+    // Partial decode keeps both valid ops, counts the poison.
+    let partial = decode_batch_partial(text)
+    assert partial is .Ok(_)
+    let decoded = match partial {
+        .Ok(v) => v,
+        .Err(_) => PartialBatch {
+            batch: Batch { from: "", clock: "", ops: Vec.new<Op>() },
+            rejected: 0,
+        },
+    }
+    assert decoded.rejected == 1
+    assert decoded.batch.ops.len() == 2
+    let receiver = Replica.new("node-b")
+    let stats = receiver.apply_batch(decoded.batch)
+    assert stats.rejected == 0
+    assert (receiver.get("a") ?? "") == "1"
+    assert (receiver.get("c") ?? "") == "3"
+    assert receiver.get("b") is .None
+    // Header/size failures stay whole-document fail-closed.
+    assert decode_batch_partial("not json") is .Err(_)
+    assert decode_batch_partial(
+        "{\"v\":1,\"from\":\"bad node\",\"clock\":\"\",\"ops\":[]}") is .Err(_)
+}
+
+test "sync07 requeue refuses foreign and unheld operations" {
+    let r = Replica.new("node-a")
+    let own = r.put("a", "1")
+    let taken = r.take_outbox()
+    assert taken.len() == 1
+    // Foreign op, own-id op not in the log, and a fork variant of
+    // the held own op all stay out of the outbox.
+    let foreign = crafted("node-b", 1, 1, "x", "y", "node-b=1")
+    let unheld = crafted("node-a", 99, 99, "x", "y", "node-a=99")
+    let forked = own.clone()
+    forked.value = "forked"
+    r.requeue_outbox([foreign, unheld, forked])
+    assert r.pending_count() == 0
+    // The genuine taken operation requeues exactly once.
+    r.requeue_outbox(taken)
+    r.requeue_outbox(taken)
+    assert r.pending_count() == 1
+    assert r.pending_ops()[0].id == "node-a:1"
+    assert r.make_batch().ops.len() == 1
+    assert r.make_batch().ops[0].node == "node-a"
+    // Clock claim at the writer's own lamport is forged causal
+    // context (an honest observer ticks past what it claims):
+    // seq=1, lamport=1048576, clock claiming victim=1048576.
+    let claim = crafted("node-m", 1, 1048576, "k", "v",
+        "node-m=1,victim=1048576")
+    assert validate_op(claim) is .Err(_)
+    let bystander = Replica.new("node-z")
+    assert bystander.apply(claim) is .Rejected
+}
+
+test "rumi sybil authors cannot fill slots reserved for declared members" {
+    // Open membership (guard off) with two declared members: Sybil
+    // authors may fill only up to leaving both member slots free.
+    let p = Replica.new("node-p")
+    assert p.declare_members(["node-p", "node-legit"]) is .Ok(_)
+    let i: u64 = 0
+    loop {
+        if i >= 1022 { break }
+        let op = crafted("s${i}", 1, 1, "k${i}", "v", "s${i}=1")
+        assert p.apply(op) is .Applied
+        i = i + 1
+    }
+    // Next Sybil would take the last reserved slot: rejected.
+    let extra = crafted("s1022", 1, 1, "kx", "v", "s1022=1")
+    assert p.apply(extra) is .Rejected
+    // The legitimate declared member still gets in, and local
+    // writes still work at the full bound.
+    let legit = crafted("node-legit", 1, 1, "legit", "v", "node-legit=1")
+    assert p.apply(legit) is .Applied
+    assert p.try_put("mine", "x") is .Ok(_)
+    assert (p.get("mine") ?? "") == "x"
+}
+
+test "rumi declare members cap binds final set including local id" {
+    let p = Replica.new("node-p")
+    // 1025 distinct ids: rejected.
+    let many = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= 1025 { break }
+        many.push("m${i}")
+        i = i + 1
+    }
+    assert p.declare_members(many) is .Err(_)
+    assert p.members().len() == 0
+    assert p.membership_epoch() == 0
+    // 1024 distinct non-local ids + auto-added local = 1025:
+    // rejected, state untouched.
+    let full = Vec.new<str>()
+    let j: u64 = 0
+    loop {
+        if j >= 1024 { break }
+        full.push("m${j}")
+        j = j + 1
+    }
+    assert p.declare_members(full) is .Err(_)
+    assert p.members().len() == 0
+    assert p.membership_epoch() == 0
+    // 1023 non-local + local = exactly 1024: accepted.
+    let fits = Vec.new<str>()
+    let k: u64 = 0
+    loop {
+        if k >= 1023 { break }
+        fits.push("m${k}")
+        k = k + 1
+    }
+    assert p.declare_members(fits) is .Ok(_)
+    assert p.members().len() == 1024
 }
