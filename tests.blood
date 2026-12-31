@@ -372,3 +372,368 @@ test "three replicas converge after pairwise exchange" {
     assert (c.get("x") ?? "") == "1"
     assert (a.get("z") ?? "") == "3"
 }
+
+// ---------- frontier gap and validation regression tests ----------
+
+priv fn crafted(node: str, seq: u64, lamport: u64, key: str, value: str, clock: str) -> Op {
+    Op {
+        id: "${node}:${seq}",
+        node: node.clone(),
+        seq: seq,
+        lamport: lamport,
+        kind: .Put,
+        key: key.clone(),
+        value: value.clone(),
+        clock: clock.clone(),
+        wall_ms: 0,
+    }
+}
+
+priv fn repeat_x(n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        s = "${s}x"
+        i = i + 1
+    }
+    s
+}
+
+test "gap arrival does not advance frontier and delta heals it" {
+    let a = Replica.new("node-a")
+    let _ = a.put("k1", "v1")
+    let _ = a.put("k2", "v2")
+    let _ = a.put("k3", "v3")
+    let _ = a.put("k4", "v4")
+    let op5 = a.put("k5", "v5")
+    let b = Replica.new("node-b")
+    assert b.apply(op5) is .Applied
+    // Held ahead of the gap, but the frontier must not jump it.
+    assert (b.get("k5") ?? "") == "v5"
+    assert b.frontier("node-a") == 0
+    assert b.clock().encode() == ""
+    let ranges = b.seen_ranges()
+    assert ranges.len() == 1
+    assert ranges[0].node == "node-a"
+    assert ranges[0].lo == 5
+    assert ranges[0].hi == 5
+    // A frontier delta still offers the missing operations.
+    let delta = a.ops_since(b.clock())
+    assert delta.len() == 5
+    let saw3 = false
+    for op in delta {
+        if op.seq == 3 { saw3 = true }
+    }
+    assert saw3
+    // A ranges delta is exact: only the four missing operations.
+    assert a.ops_since_ranges(b.seen_ranges()).len() == 4
+    let stats = b.apply_batch(a.make_delta_batch(b.clock()))
+    assert stats.applied == 4
+    assert stats.duplicates == 1
+    assert stats.rejected == 0
+    assert b.frontier("node-a") == 5
+    assert b.clock().encode() == "node-a=5"
+    assert b.log_len() == 5
+    assert (b.get("k3") ?? "") == "v3"
+    assert a.ops_since(b.clock()).len() == 0
+}
+
+test "frontier advances only over contiguous operations" {
+    let a = Replica.new("node-a")
+    let op1 = a.put("k1", "v1")
+    let op2 = a.put("k2", "v2")
+    let op3 = a.put("k3", "v3")
+    let op4 = a.put("k4", "v4")
+    let b = Replica.new("node-b")
+    assert b.apply(op2) is .Applied
+    assert b.frontier("node-a") == 0
+    assert b.apply(op1) is .Applied
+    assert b.frontier("node-a") == 2
+    assert b.apply(op4) is .Applied
+    assert b.frontier("node-a") == 2
+    let ranges = b.seen_ranges()
+    assert ranges.len() == 2
+    assert ranges[0].lo == 1 && ranges[0].hi == 2
+    assert ranges[1].lo == 4 && ranges[1].hi == 4
+    assert b.apply(op3) is .Applied
+    assert b.frontier("node-a") == 4
+    assert b.seen_ranges().len() == 1
+}
+
+test "permuted delivery converges and dropped operation heals" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let c = Replica.new("node-c")
+    let ops = Vec.new<Op>()
+    ops.push(a.put("a1", "1"))
+    ops.push(b.put("b1", "2"))
+    ops.push(c.put("c1", "3"))
+    ops.push(a.put("a2", "4"))
+    ops.push(b.put("b2", "5"))
+    ops.push(c.put("c2", "6"))
+    let d = Replica.new("node-d")
+    for idx in [5u64, 0, 3, 1, 4, 2] {
+        let _ = d.apply(ops[idx])
+    }
+    let e = Replica.new("node-e")
+    for idx in [2u64, 4, 1, 3, 0, 5] {
+        let _ = e.apply(ops[idx])
+    }
+    assert d.log_len() == 6
+    assert e.log_len() == 6
+    assert d.clock().encode() == "node-a=2,node-b=2,node-c=2"
+    assert e.clock().encode() == d.clock().encode()
+    for key in ["a1", "a2", "b1", "b2", "c1", "c2"] {
+        assert (d.get(key) ?? "") == (e.get(key) ?? "")
+        assert d.contains(key)
+    }
+    // Drop a:1, keep a:2: frontier stays 0 and the delta resends a:1.
+    let f = Replica.new("node-f")
+    assert f.apply(ops[3]) is .Applied
+    assert f.frontier("node-a") == 0
+    let heal = a.ops_since(f.clock())
+    assert heal.len() == 2
+    let stats = f.apply_batch(a.make_delta_batch_ranges(f.seen_ranges()))
+    assert stats.applied == 1
+    assert stats.duplicates == 0
+    assert f.frontier("node-a") == 2
+}
+
+test "exchange heals a gap without resending held operations" {
+    let a = Replica.new("node-a")
+    let _ = a.put("k1", "v1")
+    let _ = a.put("k2", "v2")
+    let op3 = a.put("k3", "v3")
+    let b = Replica.new("node-b")
+    assert b.apply(op3) is .Applied
+    let stats = exchange(mut a, mut b)
+    assert stats.applied == 2
+    assert stats.duplicates == 0
+    assert stats.rejected == 0
+    assert b.frontier("node-a") == 3
+    assert b.keys().len() == 3
+}
+
+test "apply rejects crafted operations without changing state" {
+    let b = Replica.new("node-b")
+    let _ = b.put("seed", "kept")
+    let bad = Vec.new<Op>()
+    // Clock claiming another node far ahead on a small lamport.
+    bad.push(crafted("node-a", 1, 1, "k", "v", "node-a=1,node-b=999999"))
+    // Clock missing the operation itself, and clock seq mismatch.
+    bad.push(crafted("node-a", 1, 1, "k", "v", "node-b=1"))
+    bad.push(crafted("node-a", 1, 2, "k", "v", "node-a=2"))
+    // Lamport zero, below seq, and at the ceiling (drift).
+    bad.push(crafted("node-a", 1, 0, "k", "v", "node-a=1"))
+    bad.push(crafted("node-a", 3, 2, "k", "v", "node-a=3"))
+    bad.push(crafted("node-a", 1, max_lamport(), "k", "v", "node-a=1"))
+    // Seq zero and seq far past the frontier.
+    bad.push(crafted("node-a", 0, 1, "k", "v", ""))
+    bad.push(crafted("node-a", 2000000, 2000000, "k", "v", "node-a=2000000"))
+    // Invalid node id, empty key, oversized key.
+    bad.push(crafted("a:b", 1, 1, "k", "v", "a:b=1"))
+    bad.push(crafted("node-a", 1, 1, "", "v", "node-a=1"))
+    bad.push(crafted("node-a", 1, 1, repeat_x(1025), "v", "node-a=1"))
+    // Malformed clock syntax.
+    bad.push(crafted("node-a", 1, 1, "k", "v", "node-a"))
+    bad.push(crafted("node-a", 1, 1, "k", "v", "node-a=1,node-a=1"))
+    // Id that does not match node and seq.
+    let mismatch = crafted("node-a", 1, 1, "k", "v", "node-a=1")
+    mismatch.id = "node-a:9"
+    bad.push(mismatch)
+    // Delete carrying a value.
+    let del = crafted("node-a", 1, 1, "k", "v", "node-a=1")
+    del.kind = .Delete
+    bad.push(del)
+    // Oversized value.
+    let huge = "x"
+    let i: u64 = 0
+    loop {
+        if i >= 21 { break }
+        huge = "${huge}${huge}"
+        i = i + 1
+    }
+    bad.push(crafted("node-a", 1, 1, "k", huge, "node-a=1"))
+    for op in bad {
+        assert b.apply(op) is .Rejected
+        assert b.apply_checked(op) is .Err(_)
+        assert b.log_len() == 1
+        assert b.lamport_now() == 1
+        assert b.clock().encode() == "node-b=1"
+        assert b.pending_count() == 1
+        assert b.conflict_count() == 0
+        assert (b.get("seed") ?? "") == "kept"
+        assert b.get("k") is .None
+    }
+    assert validate_op(bad[0]) is .Err(_)
+    // The replica still writes and accepts valid operations afterwards.
+    let next = b.put("after", "ok")
+    assert next.id == "node-b:2"
+    assert b.apply(crafted("node-a", 1, 1, "k", "v", "node-a=1")) is .Applied
+    assert (b.get("k") ?? "") == "v"
+}
+
+test "duplicate id with different content is rejected as a fork" {
+    let a = Replica.new("node-a")
+    let op = a.put("k", "original")
+    let b = Replica.new("node-b")
+    assert b.apply(op) is .Applied
+    assert b.apply(op) is .Duplicate
+    let fork = op.clone()
+    fork.value = "forked"
+    assert b.apply(fork) is .Rejected
+    let retimed = op.clone()
+    retimed.wall_ms = 999
+    assert b.apply(retimed) is .Rejected
+    assert b.log_len() == 1
+    assert (b.get("k") ?? "") == "original"
+}
+
+test "drift and gap rejections succeed on redelivery after catch up" {
+    let b = Replica.new("node-b")
+    let ahead = crafted("node-a", 1, 2000000, "k", "v", "node-a=1")
+    assert b.apply(ahead) is .Rejected
+    assert b.log_len() == 0
+    // Catch up to within the drift bound, then redeliver.
+    let catchup = crafted("node-c", 1, max_lamport_drift(), "seed", "s", "node-c=1")
+    assert b.apply(catchup) is .Applied
+    assert b.apply(ahead) is .Applied
+    assert (b.get("k") ?? "") == "v"
+    // Seq gap alone, with lamport already in drift range, still rejects.
+    let gap = crafted("node-d", 2000000, 2000000, "g", "v", "node-d=2000000")
+    assert b.apply(gap) is .Rejected
+    assert b.frontier("node-d") == 0
+    assert b.get("g") is .None
+}
+
+test "own node poison does not exhaust local seq or lamport" {
+    let r = Replica.new("node-a")
+    let poison = crafted("node-a", 2000000, 2000000, "k", "v", "node-a=2000000")
+    assert r.apply(poison) is .Rejected
+    let op = r.put("k", "mine")
+    assert op.id == "node-a:1"
+    assert op.lamport == 1
+    assert r.frontier("node-a") == 1
+}
+
+test "own operations ahead of a gap continue seq without frontier jump" {
+    let a = Replica.new("node-a")
+    let op1 = a.put("k1", "v1")
+    let op2 = a.put("k2", "v2")
+    let op3 = a.put("k3", "v3")
+    let op4 = a.put("k4", "v4")
+    let op5 = a.put("k5", "v5")
+    // A restored clone of node-a receives its own seq 5 first.
+    let clone = Replica.new("node-a")
+    assert clone.apply(op5) is .Applied
+    assert clone.frontier("node-a") == 0
+    let op6 = clone.put("k6", "v6")
+    assert op6.id == "node-a:6"
+    assert op6.clock.contains("node-a=6")
+    assert clone.frontier("node-a") == 0
+    for op in [op1, op2, op3, op4] {
+        assert clone.apply(op) is .Applied
+    }
+    assert clone.frontier("node-a") == 6
+    assert clone.log_len() == 6
+}
+
+test "local write validation is explicit" {
+    assert Replica.try_new("") is .Err(_)
+    assert Replica.try_new("a:b") is .Err(_)
+    assert Replica.try_new("node-a") is .Ok(_)
+    let r = Replica.new("node-a")
+    assert r.try_put("", "v") is .Err(_)
+    assert r.try_put(repeat_x(1025), "v") is .Err(_)
+    assert r.try_delete("") is .Err(_)
+    assert r.log_len() == 0
+    assert r.pending_count() == 0
+    // Legacy put/delete return the rejected sentinel, changing nothing.
+    let sentinel = r.put("", "v")
+    assert sentinel.seq == 0
+    assert sentinel.id == ""
+    assert r.log_len() == 0
+    let ok = r.try_put("k", "v")
+    assert ok is .Ok(_)
+    assert r.log_len() == 1
+    // An invalid node id mints nothing, locally or for peers.
+    let inert = Replica.new("a:b")
+    assert inert.put("k", "v").seq == 0
+    assert inert.try_put("k", "v") is .Err(_)
+    assert inert.log_len() == 0
+    assert inert.pending_count() == 0
+    assert inert.get("k") is .None
+}
+
+test "batch header validation and header clock never moves frontier" {
+    let a = Replica.new("node-a")
+    let op1 = a.put("k1", "v1")
+    let op2 = a.put("k2", "v2")
+    let b = Replica.new("node-b")
+    let bad_from = Batch { from: "bad node", clock: "", ops: [op1.clone()] }
+    let s1 = b.apply_batch(bad_from)
+    assert s1.rejected == 1
+    assert s1.applied == 0
+    assert b.log_len() == 0
+    let bad_clock = Batch { from: "node-a", clock: "garbage", ops: [op1.clone()] }
+    assert b.apply_batch(bad_clock).rejected == 1
+    assert b.log_len() == 0
+    // A claimed header clock is not merged into the frontier.
+    let claiming = Batch { from: "node-a", clock: "node-a=1,node-b=999999", ops: [op1.clone()] }
+    let s2 = b.apply_batch(claiming)
+    assert s2.applied == 1
+    assert b.frontier("node-b") == 0
+    assert b.clock().encode() == "node-a=1"
+    // Mixed batch: valid operations apply, invalid ones are counted.
+    let invalid = crafted("node-a", 2, 2, "k2", "v2", "node-a=2,node-b=999999")
+    let mixed = Batch { from: "node-a", clock: "node-a=2", ops: [invalid, op2.clone()] }
+    let s3 = b.apply_batch(mixed)
+    assert s3.applied == 1
+    assert s3.rejected == 1
+    assert b.frontier("node-a") == 2
+    assert (b.get("k2") ?? "") == "v2"
+}
+
+test "wire decode rejects the same operations apply rejects" {
+    assert decode_op("{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1,node-b=999999\",\"wall_ms\":0}") is .Err(_)
+    assert decode_op("{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-b=1\",\"wall_ms\":0}") is .Err(_)
+    assert decode_op("{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":0,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}") is .Err(_)
+    assert decode_op("{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"delete\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}") is .Err(_)
+    assert decode_op("{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}") is .Err(_)
+    assert decode_op("{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}") is .Ok(_)
+}
+
+test "state import rejects poisoned counters and clocks" {
+    let huge = "{\"v\":1,\"node\":\"node-a\",\"seq\":9223372036854775807,\"lamport\":9223372036854775807,\"clock\":\"node-b=999999\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[]}"
+    assert Replica.import_state(huge) is .Err(_)
+    let bad_clock = "{\"v\":1,\"node\":\"node-a\",\"seq\":0,\"lamport\":0,\"clock\":\"garbage\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[]}"
+    assert Replica.import_state(bad_clock) is .Err(_)
+    let seq_ahead = "{\"v\":1,\"node\":\"node-a\",\"seq\":5,\"lamport\":1,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[]}"
+    assert Replica.import_state(seq_ahead) is .Err(_)
+    let bad_op = "{\"v\":1,\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"clock\":\"node-a=1\",\"online\":true,\"ops\":[{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1,node-b=999999\",\"wall_ms\":0}],\"outbox_ids\":[],\"conflicts\":[]}"
+    assert Replica.import_state(bad_op) is .Err(_)
+    let unknown_outbox = "{\"v\":1,\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"clock\":\"node-a=1\",\"online\":true,\"ops\":[{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}],\"outbox_ids\":[\"node-a:9\"],\"conflicts\":[]}"
+    assert Replica.import_state(unknown_outbox) is .Err(_)
+    // Duplicate outbox ids dedupe; a stored clock claiming operations
+    // the log does not hold is ignored, frontier comes from the log.
+    let dup_outbox = "{\"v\":1,\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"clock\":\"node-a=1,node-b=50\",\"online\":true,\"ops\":[{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}],\"outbox_ids\":[\"node-a:1\",\"node-a:1\"],\"conflicts\":[]}"
+    let restored = Replica.import_state(dup_outbox)
+    assert restored is .Ok(_)
+    let r = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert r.pending_count() == 1
+    assert r.frontier("node-b") == 0
+    assert r.clock().encode() == "node-a=1"
+    assert (r.get("k") ?? "") == "v"
+}
+
+test "clocks saturate at the ceiling instead of wrapping" {
+    let c = Lamport.new()
+    assert c.observe(max_lamport() + 1000) == max_lamport()
+    assert c.tick() == max_lamport()
+    let clock = VectorClock.new()
+    clock.set_max("node-a", max_clock_count() + 1000)
+    assert clock.get("node-a") == max_clock_count()
+    assert clock.tick("node-a") == max_clock_count()
+    assert VectorClock.decode("node-a=9223372036854775808") is .Err(_)
+}

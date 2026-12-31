@@ -17,6 +17,24 @@ namespace bloodstack_sync
 // other, and they disagree, the merge records a Conflict (the LWW winner
 // is still applied) so the application can surface or reconcile it.
 //
+// A replica's vector clock is its contiguous frontier: counter n for a
+// node means operations 1..n from that node are all in the log. An
+// operation arriving ahead of a gap (seq 5 before seq 3) joins the log
+// and the seen ranges, but does not advance the frontier past the gap,
+// so a later delta computed from the frontier still offers the missing
+// operations and the gap heals. An operation's own clock snapshot is
+// causal context for conflict detection only; it is never merged into
+// the frontier, so a crafted clock cannot claim operations the replica
+// does not hold.
+//
+// Every operation entering a replica -- apply, apply_batch, wire decode,
+// state import, local writes -- passes the same validation
+// (validate_op plus stateful drift/gap bounds in apply_checked).
+// Invalid operations are Rejected with no state change. Validation
+// bounds damage from a buggy or crafted peer; it is not authentication:
+// a peer that can deliver well-formed operations can still write, so
+// sign or encrypt at the transport layer if that matters.
+//
 // The wire format is JSON (see encode_batch / decode_batch). This package
 // owns no socket and no storage format beyond the JSON state export:
 // the caller moves batches over whatever transport it prefers and stores
@@ -50,6 +68,10 @@ pub enum ApplyOutcome {
     ConflictWon
     // Concurrent divergent write; existing entry kept by LWW.
     ConflictLost
+    // Operation failed validation; nothing changed. Use apply_checked
+    // for the reason. A drift/gap rejection can succeed on redelivery
+    // after the replica catches up; a malformed operation never will.
+    Rejected
 }
 
 @derive(Copy)
@@ -58,7 +80,27 @@ pub struct SyncStats {
     pub duplicates: u64
     pub stale: u64
     pub conflicts: u64
+    pub rejected: u64
 }
+
+// ---------- validation limits ----------
+//
+// Bounds every operation must satisfy, on every entry path. The seq /
+// lamport ceiling leaves headroom so checked +1 increments in local
+// writes and clocks can never wrap. Drift and gap bounds are relative
+// to the receiving replica: an operation further ahead than that is
+// rejected for now and accepted on redelivery once the replica has
+// caught up (delta sync keeps offering it, because the frontier does
+// not advance past operations the replica does not hold).
+
+pub fn max_op_seq() -> u64 { 9223372036854775807 }
+pub fn max_lamport() -> u64 { 9223372036854775807 }
+pub fn max_clock_count() -> u64 { 9223372036854775807 }
+pub fn max_clock_entries() -> u64 { 1024 }
+pub fn max_key_bytes() -> u64 { 1024 }
+pub fn max_value_bytes() -> u64 { 1048576 }
+pub fn max_lamport_drift() -> u64 { 1048576 }
+pub fn max_seq_gap() -> u64 { 1048576 }
 
 // One operation in the log. `id` is "${node}:${seq}" and is globally
 // unique as long as node ids are unique. `clock` is the writer's vector
@@ -111,6 +153,16 @@ pub struct Batch {
     pub ops: Vec<Op>
 }
 
+// One inclusive range of per-node sequence numbers a replica holds in
+// its log. Seen ranges describe held operations exactly, including
+// operations ahead of a frontier gap, so a delta computed from ranges
+// sends neither missing operations late nor held operations again.
+pub struct SeenRange {
+    pub node: str
+    pub lo: u64
+    pub hi: u64
+}
+
 // ---------- node ids ----------
 
 // Node ids appear inside operation ids and encoded vector clocks, so
@@ -140,15 +192,19 @@ pub fn Lamport.new() -> Lamport {
     Lamport { value: 0 }
 }
 
-// Advance for a local event; returns the new value.
+// Advance for a local event; returns the new value. Saturates at
+// max_lamport() instead of wrapping; Replica writes check headroom
+// before ticking and fail explicitly at the ceiling.
 pub fn Lamport.tick(mut c: Lamport) -> u64 {
-    c.value = c.value + 1
+    if c.value < max_lamport() { c.value = c.value + 1 }
     c.value
 }
 
 // Advance past a remote timestamp seen in a received operation.
+// Remote values past max_lamport() are clamped to the ceiling.
 pub fn Lamport.observe(mut c: Lamport, remote: u64) -> u64 {
-    if remote > c.value { c.value = remote }
+    let bounded = if remote > max_lamport() { max_lamport() } else { remote }
+    if bounded > c.value { c.value = bounded }
     c.value
 }
 
@@ -178,27 +234,34 @@ pub fn VectorClock.get(c: VectorClock, node: str) -> u64 {
     0
 }
 
-// Increment one node's counter; returns the new count.
+// Increment one node's counter; returns the new count. Saturates at
+// max_clock_count() instead of wrapping.
 pub fn VectorClock.tick(mut c: VectorClock, node: str) -> u64 {
-    let next = c.get(node) + 1
+    let current = c.get(node)
+    if current >= max_clock_count() { return current }
+    let next = current + 1
     c.set_max(node, next)
     next
 }
 
-// Raise one node's counter to at least `count`.
+// Raise one node's counter to at least `count`, clamped to
+// max_clock_count(). Note a bare VectorClock is just a value: raising
+// a counter here claims nothing about any replica. Replica frontiers
+// only advance over operations actually in the log.
 pub fn VectorClock.set_max(mut c: VectorClock, node: str, count: u64) {
+    let bounded = if count > max_clock_count() { max_clock_count() } else { count }
     let out = Vec.new<ClockEntry>()
     let found = false
     for e in c.entries {
         let entry = e.clone()
         if entry.node == node {
             found = true
-            if count > entry.count { entry.count = count }
+            if bounded > entry.count { entry.count = bounded }
         }
         out.push(entry)
     }
-    if !found && count > 0 {
-        out.push(ClockEntry { node: node.clone(), count: count })
+    if !found && bounded > 0 {
+        out.push(ClockEntry { node: node.clone(), count: bounded })
     }
     c.entries = out
 }
@@ -274,12 +337,84 @@ pub fn VectorClock.decode(text: str) -> Result<VectorClock, str> {
         }
         let count = try { std.num.parse_u64(pair[1])? } catch { _ => return .Err("bad count in vector clock: ${part}") }
         if count == 0 { return .Err("zero count in vector clock: ${part}") }
+        if count > max_clock_count() {
+            return .Err("count too large in vector clock: ${part}")
+        }
+        if clock.entries.len() >= max_clock_entries() {
+            return .Err("too many entries in vector clock")
+        }
         if clock.get(pair[0]) > 0 {
             return .Err("duplicate node in vector clock: ${pair[0]}")
         }
         clock.set_max(pair[0], count)
     }
     .Ok(clock)
+}
+
+// ---------- operation validation ----------
+
+// Stateless validation every operation must pass, whichever path it
+// arrives by: apply, apply_batch, wire decode, state import, or local
+// construction. Stateful bounds (lamport drift and seq gap relative to
+// the receiving replica) are checked separately in apply_checked.
+//
+// Beyond shape and size limits this enforces the invariants an honest
+// writer always satisfies: the clock snapshot contains exactly
+// node=seq for the operation itself, lamport is at least seq, and no
+// clock count exceeds lamport (the writer had observed every operation
+// its clock claims, so its lamport had already passed each of them).
+// A clock claiming another node far ahead therefore cannot ride in on
+// a small-lamport operation.
+pub fn validate_op(op: Op) -> Result<bool, str> {
+    if !is_valid_node_id(op.node) {
+        return .Err("bad node id in operation: ${op.node}")
+    }
+    if op.seq == 0 { return .Err("operation seq must be at least 1") }
+    if op.seq > max_op_seq() { return .Err("operation seq too large: ${op.seq}") }
+    if op.id != "${op.node}:${op.seq}" {
+        return .Err("operation id does not match node and seq: ${op.id}")
+    }
+    if op.lamport == 0 { return .Err("operation lamport must be at least 1") }
+    if op.lamport > max_lamport() {
+        return .Err("operation lamport too large: ${op.lamport}")
+    }
+    if op.lamport < op.seq {
+        return .Err("operation lamport ${op.lamport} is below its seq ${op.seq}")
+    }
+    if op.key.is_empty() { return .Err("operation key is empty") }
+    if op.key.len() > max_key_bytes() {
+        return .Err("operation key too large: ${op.key.len()} bytes")
+    }
+    if op.value.len() > max_value_bytes() {
+        return .Err("operation value too large: ${op.value.len()} bytes")
+    }
+    if op.kind is .Delete && !op.value.is_empty() {
+        return .Err("delete operation must carry an empty value")
+    }
+    let clock = VectorClock.decode(op.clock)
+    if clock is .Err(_) {
+        return .Err(match clock { .Err(m) => m, .Ok(_) => "bad clock" })
+    }
+    let decoded = match clock { .Ok(c) => c, .Err(_) => VectorClock.new() }
+    if decoded.get(op.node) != op.seq {
+        return .Err("operation clock must contain ${op.node}=${op.seq}: ${op.clock}")
+    }
+    for e in decoded.entries {
+        if e.count > op.lamport {
+            return .Err("operation clock count ${e.node}=${e.count} exceeds lamport ${op.lamport}")
+        }
+    }
+    .Ok(true)
+}
+
+// Field-for-field equality, used to tell an idempotent redelivery from
+// a forked operation reusing an id with different content.
+priv fn ops_equal(a: Op, b: Op) -> bool {
+    a.id == b.id && a.node == b.node && a.seq == b.seq
+        && a.lamport == b.lamport
+        && (a.kind is .Delete) == (b.kind is .Delete)
+        && a.key == b.key && a.value == b.value
+        && a.clock == b.clock && a.wall_ms == b.wall_ms
 }
 
 // ---------- replica ----------
@@ -296,10 +431,23 @@ pub struct Replica {
     online: bool
 }
 
-// Create a replica for `node`. Node ids must be unique across replicas
-// that exchange operations; see is_valid_node_id for the allowed shape.
-// A replica starts online; set_online(false) models going offline, which
-// holds the outbox (take_outbox returns nothing) until reconnected.
+// Create a replica for `node`, rejecting an invalid node id. Node ids
+// must be unique across replicas that exchange operations; see
+// is_valid_node_id for the allowed shape. A replica starts online;
+// set_online(false) models going offline, which holds the outbox
+// (take_outbox returns nothing) until reconnected.
+pub fn Replica.try_new(node: str) -> Result<Replica, str> {
+    if !is_valid_node_id(node) {
+        return .Err("bad node id: ${node}")
+    }
+    .Ok(Replica.new(node))
+}
+
+// Create a replica for `node`. Prefer try_new: with an invalid node id
+// this replica is inert for local writes (put/delete return a rejected
+// sentinel operation with seq 0 and change nothing, try_put/try_delete
+// return the reason) because no operation it minted could pass peer
+// validation.
 pub fn Replica.new(node: str) -> Replica {
     Replica {
         node: node.clone(),
@@ -322,8 +470,15 @@ pub fn Replica.lamport_now(r: Replica) -> u64 {
     r.lamport
 }
 
+// The contiguous frontier: counter n for a node means operations
+// 1..n from that node are all in the log. Operations held ahead of a
+// gap do not raise the frontier; see seen_ranges for exact holdings.
 pub fn Replica.clock(r: Replica) -> VectorClock {
     r.clock.clone_clock()
+}
+
+pub fn Replica.frontier(r: Replica, node: str) -> u64 {
+    r.clock.get(node)
 }
 
 pub fn Replica.is_online(r: Replica) -> bool {
@@ -336,29 +491,107 @@ pub fn Replica.set_online(mut r: Replica, online: bool) {
 
 // ---------- local writes ----------
 
-priv fn Replica.write(mut r: Replica, kind: OpKind, key: str, value: str, wall_ms: u64) -> Op {
-    r.seq = r.seq + 1
-    r.lamport = r.lamport + 1
-    let _ = r.clock.tick(r.node)
+// Advance the frontier for `node` over operations now contiguously in
+// the log. This is the only way a replica frontier moves: never by
+// merging a claimed clock, never by jumping to an operation's seq.
+priv fn Replica.advance_frontier(mut r: Replica, node: str) {
+    loop {
+        let next = r.clock.get(node) + 1
+        if !r.has_op("${node}:${next}") { break }
+        r.clock.set_max(node, next)
+    }
+}
+
+priv fn Replica.try_write(mut r: Replica, kind: OpKind, key: str, value: str, wall_ms: u64) -> Result<Op, str> {
+    if !is_valid_node_id(r.node) {
+        return .Err("bad node id: ${r.node}")
+    }
+    if key.is_empty() { return .Err("operation key is empty") }
+    if key.len() > max_key_bytes() {
+        return .Err("operation key too large: ${key.len()} bytes")
+    }
+    if value.len() > max_value_bytes() {
+        return .Err("operation value too large: ${value.len()} bytes")
+    }
+    if r.seq >= max_op_seq() {
+        return .Err("operation seq exhausted for node ${r.node}; rotate the node id")
+    }
+    if r.lamport >= max_lamport() {
+        return .Err("lamport clock exhausted for node ${r.node}; rotate the node id")
+    }
+    if r.seq > r.lamport {
+        return .Err("replica seq ${r.seq} is ahead of lamport ${r.lamport}; state is inconsistent")
+    }
+    let seq = r.seq + 1
+    let lamport = r.lamport + 1
+    // Causal snapshot: the held frontier, with this node's counter at
+    // the new seq. Operations held ahead of a gap on other nodes are
+    // under-claimed, which can only record a conflict, never hide one.
+    let snapshot = r.clock.clone_clock()
+    snapshot.set_max(r.node, seq)
     let op = Op {
-        id: "${r.node}:${r.seq}",
+        id: "${r.node}:${seq}",
         node: r.node.clone(),
-        seq: r.seq,
-        lamport: r.lamport,
+        seq: seq,
+        lamport: lamport,
         kind: kind,
         key: key.clone(),
         value: value.clone(),
-        clock: r.clock.encode(),
+        clock: snapshot.encode(),
         wall_ms: wall_ms,
     }
+    let checked = validate_op(op)
+    if checked is .Err(_) {
+        return .Err(match checked { .Err(m) => m, .Ok(_) => "invalid local operation" })
+    }
+    r.seq = seq
+    r.lamport = lamport
     r.log.push(op.clone())
     r.outbox.push(op.clone())
+    r.advance_frontier(r.node)
     r.install(op)
-    op
+    .Ok(op)
+}
+
+// The operation legacy put/delete return when a write is rejected:
+// seq 0, empty id, nothing logged, queued, or installed. Prefer
+// try_put/try_delete, which return the reason.
+priv fn Replica.rejected_op(r: Replica, kind: OpKind, key: str, value: str, wall_ms: u64) -> Op {
+    Op {
+        id: "",
+        node: r.node.clone(),
+        seq: 0,
+        lamport: 0,
+        kind: kind,
+        key: key.clone(),
+        value: value.clone(),
+        clock: "",
+        wall_ms: wall_ms,
+    }
+}
+
+priv fn Replica.write(mut r: Replica, kind: OpKind, key: str, value: str, wall_ms: u64) -> Op {
+    match r.try_write(kind, key, value, wall_ms) {
+        .Ok(op) => op,
+        .Err(_) => r.rejected_op(kind, key, value, wall_ms),
+    }
+}
+
+// Write a key locally, rejecting an invalid node id, key, or value and
+// seq/lamport exhaustion. Applies immediately, appends to the
+// operation log, and queues the operation in the offline outbox.
+pub fn Replica.try_put(mut r: Replica, key: str, value: str) -> Result<Op, str> {
+    r.try_write(.Put, key, value, 0)
+}
+
+pub fn Replica.try_put_at(mut r: Replica, key: str, value: str, wall_ms: u64) -> Result<Op, str> {
+    r.try_write(.Put, key, value, wall_ms)
 }
 
 // Write a key locally. Applies immediately, appends to the operation
-// log, and queues the operation in the offline outbox. Returns the op.
+// log, and queues the operation in the offline outbox. Returns the op,
+// or a rejected sentinel (seq 0, empty id, no state change) when the
+// write is invalid; try_put returns the reason instead.
 pub fn Replica.put(mut r: Replica, key: str, value: str) -> Op {
     r.write(.Put, key, value, 0)
 }
@@ -367,8 +600,18 @@ pub fn Replica.put_at(mut r: Replica, key: str, value: str, wall_ms: u64) -> Op 
     r.write(.Put, key, value, wall_ms)
 }
 
+// Delete a key locally, leaving a tombstone, with try_put's checks.
+pub fn Replica.try_delete(mut r: Replica, key: str) -> Result<Op, str> {
+    r.try_write(.Delete, key, "", 0)
+}
+
+pub fn Replica.try_delete_at(mut r: Replica, key: str, wall_ms: u64) -> Result<Op, str> {
+    r.try_write(.Delete, key, "", wall_ms)
+}
+
 // Delete a key locally, leaving a tombstone. Deleting an absent key
 // still records the tombstone so concurrent older puts lose to it.
+// Invalid writes return the rejected sentinel; see put.
 pub fn Replica.delete(mut r: Replica, key: str) -> Op {
     r.write(.Delete, key, "", 0)
 }
@@ -487,15 +730,72 @@ pub fn Replica.has_op(r: Replica, id: str) -> bool {
     false
 }
 
-// Operations a peer with `peer_clock` has not seen yet: every logged op
-// whose per-node seq is past the peer's counter for that node. This is
-// the delta a sync round sends instead of the whole log.
+// Operations past a peer's contiguous frontier: every logged op whose
+// per-node seq is past the peer's counter for that node. Because a
+// frontier never jumps a gap, this always includes operations missing
+// below operations the peer already holds, so gaps heal on the next
+// delta round. It may also resend operations the peer holds ahead of
+// its gap; those apply as Duplicate. ops_since_ranges is exact.
 pub fn Replica.ops_since(r: Replica, peer_clock: VectorClock) -> Vec<Op> {
     let out = Vec.new<Op>()
     for op in r.log {
         if op.seq > peer_clock.get(op.node) {
             out.push(op.clone())
         }
+    }
+    out
+}
+
+// Exact holdings as inclusive per-node seq ranges, sorted by node then
+// range start. A replica holding seq 1,2,5 of a node reports
+// [1,2] and [5,5] while its frontier for the node is 2.
+pub fn Replica.seen_ranges(r: Replica) -> Vec<SeenRange> {
+    let nodes = Vec.new<str>()
+    for op in r.log {
+        if !nodes.contains(op.node) { nodes.push(op.node.clone()) }
+    }
+    nodes.sort()
+    let out = Vec.new<SeenRange>()
+    for node in nodes {
+        let seqs = Vec.new<u64>()
+        for op in r.log {
+            if op.node == node { seqs.push(op.seq) }
+        }
+        seqs.sort()
+        let lo: u64 = 0
+        let hi: u64 = 0
+        for seq in seqs {
+            if lo == 0 {
+                lo = seq
+                hi = seq
+            } else if seq == hi + 1 {
+                hi = seq
+            } else if seq > hi + 1 {
+                out.push(SeenRange { node: node.clone(), lo: lo, hi: hi })
+                lo = seq
+                hi = seq
+            }
+        }
+        if lo > 0 {
+            out.push(SeenRange { node: node.clone(), lo: lo, hi: hi })
+        }
+    }
+    out
+}
+
+// Operations a peer holding `peer_ranges` does not hold: the exact
+// delta, including operations below a gap and excluding operations
+// the peer already holds ahead of it.
+pub fn Replica.ops_since_ranges(r: Replica, peer_ranges: Vec<SeenRange>) -> Vec<Op> {
+    let out = Vec.new<Op>()
+    for op in r.log {
+        let held = false
+        for range in peer_ranges {
+            if range.node == op.node && op.seq >= range.lo && op.seq <= range.hi {
+                held = true
+            }
+        }
+        if !held { out.push(op.clone()) }
     }
     out
 }
@@ -525,10 +825,12 @@ pub fn Replica.take_outbox(mut r: Replica) -> Vec<Op> {
 }
 
 // Put operations back at the front of the outbox after a failed send,
-// skipping any already queued.
+// skipping any already queued and any that fail validate_op, so a
+// crafted operation cannot enter the outbox through this path either.
 pub fn Replica.requeue_outbox(mut r: Replica, ops: Vec<Op>) {
     let out = Vec.new<Op>()
     for op in ops {
+        if validate_op(op) is .Err(_) { continue }
         let queued = false
         for q in r.outbox {
             if q.id == op.id { queued = true }
@@ -581,26 +883,57 @@ priv fn Replica.record_conflict(mut r: Replica, entry: Entry, op: Op, incoming_w
     })
 }
 
-// Merge one remote (or replayed) operation. Idempotent: re-applying an
-// operation already in the log is a Duplicate and changes nothing.
-// Every new operation joins the log and advances both clocks, even when
-// it loses LWW, so later deltas and conflict checks stay correct.
-pub fn Replica.apply(mut r: Replica, op: Op) -> ApplyOutcome {
-    if r.has_op(op.id) { return .Duplicate }
+// Merge one remote (or replayed) operation, with the rejection reason.
+// Validation runs before any state change, so an Err leaves the log,
+// entries, clocks, outbox, and conflicts exactly as they were:
+//
+// - validate_op: shape, size, id, clock-contains-node=seq, and clock
+//   counts bounded by lamport.
+// - Lamport drift: op.lamport may exceed the local lamport by at most
+//   max_lamport_drift(), so one crafted stamp cannot win every key
+//   forever or exhaust the local clock.
+// - Seq gap: op.seq may exceed the held frontier for its node by at
+//   most max_seq_gap(), so one crafted seq cannot poison the frontier
+//   or the local seq counter.
+//
+// Drift/gap rejections are retryable: redeliver after catching up and
+// the same operation applies. Idempotent: re-applying an identical
+// operation already in the log is a Duplicate; the same id with
+// different content is a fork and is rejected. Every accepted new
+// operation joins the log even when it loses LWW. The frontier advances
+// only over contiguously held operations, and the operation's clock
+// snapshot is never merged into it.
+pub fn Replica.apply_checked(mut r: Replica, op: Op) -> Result<ApplyOutcome, str> {
+    let checked = validate_op(op)
+    if checked is .Err(_) {
+        return .Err(match checked { .Err(m) => m, .Ok(_) => "invalid operation" })
+    }
+    for existing in r.log {
+        if existing.id == op.id {
+            if ops_equal(existing, op) { return .Ok(.Duplicate) }
+            return .Err("operation id ${op.id} already held with different content")
+        }
+    }
+    if op.lamport > r.lamport + max_lamport_drift() {
+        return .Err("operation lamport ${op.lamport} is too far ahead of local lamport ${r.lamport}")
+    }
+    let frontier = r.clock.get(op.node)
+    if op.seq > frontier + max_seq_gap() {
+        return .Err("operation seq ${op.seq} is too far ahead of frontier ${frontier} for node ${op.node}")
+    }
     r.log.push(op.clone())
     if op.lamport > r.lamport { r.lamport = op.lamport }
     let op_clock = match VectorClock.decode(op.clock) {
         .Ok(c) => c,
         .Err(_) => VectorClock.new(),
     }
-    r.clock.merge(op_clock)
-    r.clock.set_max(op.node, op.seq)
+    r.advance_frontier(op.node)
     if op.node == r.node && op.seq > r.seq { r.seq = op.seq }
 
     let current = r.entry(op.key)
     if current is .None {
         r.install(op)
-        return .Applied
+        return .Ok(.Applied)
     }
     let entry = current ?? r.entries[0].clone()
     let incoming_deleted = op.kind is .Delete
@@ -617,24 +950,47 @@ pub fn Replica.apply(mut r: Replica, op: Op) -> ApplyOutcome {
         r.record_conflict(entry, op, wins)
         if wins {
             r.install(op)
-            return .ConflictWon
+            return .Ok(.ConflictWon)
         }
-        return .ConflictLost
+        return .Ok(.ConflictLost)
     }
     if wins {
         r.install(op)
-        return .Applied
+        return .Ok(.Applied)
     }
-    .Stale
+    .Ok(.Stale)
 }
 
+// Merge one remote (or replayed) operation. Same validation as
+// apply_checked; an invalid operation returns Rejected and changes
+// nothing.
+pub fn Replica.apply(mut r: Replica, op: Op) -> ApplyOutcome {
+    match r.apply_checked(op) {
+        .Ok(outcome) => outcome,
+        .Err(_) => .Rejected,
+    }
+}
+
+// Merge a batch. The batch header is validated (sender node id and
+// clock syntax/bounds); a bad header rejects every operation in the
+// batch with no state change. The header clock is the sender's claimed
+// frontier and is never merged into the local frontier -- only
+// operations actually held advance it -- so an empty or crafted batch
+// cannot move the local clock. Each operation is then validated
+// individually: valid operations apply, invalid ones count as
+// rejected and change nothing.
 pub fn Replica.apply_batch(mut r: Replica, batch: Batch) -> SyncStats {
-    let stats = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0 }
+    let stats = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 }
+    if !is_valid_node_id(batch.from) || VectorClock.decode(batch.clock) is .Err(_) {
+        stats.rejected = batch.ops.len()
+        return stats
+    }
     for op in batch.ops {
         let outcome = r.apply(op)
         if outcome is .Applied { stats.applied = stats.applied + 1 }
         if outcome is .Duplicate { stats.duplicates = stats.duplicates + 1 }
         if outcome is .Stale { stats.stale = stats.stale + 1 }
+        if outcome is .Rejected { stats.rejected = stats.rejected + 1 }
         if outcome is .ConflictWon {
             stats.applied = stats.applied + 1
             stats.conflicts = stats.conflicts + 1
@@ -648,16 +1004,18 @@ pub fn Replica.apply_batch(mut r: Replica, batch: Batch) -> SyncStats {
 }
 
 // One bidirectional sync round between two replicas in the same process:
-// each side sends the operations the other has not seen (by vector
-// clock), and delivered own operations leave the sender's outbox. When
-// either side is offline nothing moves and zero stats are returned.
-// Returns combined stats for both directions. Network transports do the
-// same exchange with make_delta_batch / encode_batch / decode_batch.
+// each side sends exactly the operations the other does not hold (by
+// seen ranges, so operations missing below a gap are included and held
+// operations are not resent), and delivered own operations leave the
+// sender's outbox. When either side is offline nothing moves and zero
+// stats are returned. Returns combined stats for both directions.
+// Network transports do the same exchange with make_delta_batch /
+// make_delta_batch_ranges and encode_batch / decode_batch.
 pub fn exchange(mut a: Replica, mut b: Replica) -> SyncStats {
-    let total = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0 }
+    let total = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 }
     if !a.online || !b.online { return total }
-    let to_b = a.make_delta_batch(b.clock())
-    let to_a = b.make_delta_batch(a.clock())
+    let to_b = a.make_delta_batch_ranges(b.seen_ranges())
+    let to_a = b.make_delta_batch_ranges(a.seen_ranges())
     let sb = b.apply_batch(to_b)
     let sa = a.apply_batch(to_a)
     let ack_a = Vec.new<str>()
@@ -674,6 +1032,7 @@ pub fn exchange(mut a: Replica, mut b: Replica) -> SyncStats {
     total.duplicates = sa.duplicates + sb.duplicates
     total.stale = sa.stale + sb.stale
     total.conflicts = sa.conflicts + sb.conflicts
+    total.rejected = sa.rejected + sb.rejected
     total
 }
 
@@ -700,9 +1059,17 @@ pub fn Replica.make_batch(r: Replica) -> Batch {
     Batch { from: r.node.clone(), clock: r.clock.encode(), ops: r.pending_ops() }
 }
 
-// Batch of every logged operation the peer has not seen, by its clock.
+// Batch of every logged operation past the peer's contiguous
+// frontier. Includes operations missing below a gap; may resend
+// operations the peer holds ahead of the gap (Duplicate on apply).
 pub fn Replica.make_delta_batch(r: Replica, peer_clock: VectorClock) -> Batch {
     Batch { from: r.node.clone(), clock: r.clock.encode(), ops: r.ops_since(peer_clock) }
+}
+
+// Batch of exactly the logged operations the peer does not hold, by
+// its seen ranges.
+pub fn Replica.make_delta_batch_ranges(r: Replica, peer_ranges: Vec<SeenRange>) -> Batch {
+    Batch { from: r.node.clone(), clock: r.clock.encode(), ops: r.ops_since_ranges(peer_ranges) }
 }
 
 // ---------- tombstone compaction ----------
@@ -789,18 +1156,10 @@ priv fn op_to_wire(op: Op) -> OpWire {
 }
 
 priv fn op_from_wire(w: OpWire) -> Result<Op, str> {
-    if !is_valid_node_id(w.node) { return .Err("bad node id in operation: ${w.node}") }
-    if w.seq == 0 { return .Err("operation seq must be at least 1") }
-    if w.id != "${w.node}:${w.seq}" { return .Err("operation id does not match node and seq: ${w.id}") }
-    if w.key.is_empty() { return .Err("operation key is empty") }
     if w.kind != "put" && w.kind != "delete" {
         return .Err("unknown operation kind: ${w.kind}")
     }
-    let clock = VectorClock.decode(w.clock)
-    if clock is .Err(_) {
-        return .Err(match clock { .Err(m) => m, .Ok(_) => "bad clock" })
-    }
-    .Ok(Op {
+    let op = Op {
         id: w.id.clone(),
         node: w.node.clone(),
         seq: w.seq,
@@ -810,7 +1169,14 @@ priv fn op_from_wire(w: OpWire) -> Result<Op, str> {
         value: w.value.clone(),
         clock: w.clock.clone(),
         wall_ms: w.wall_ms,
-    })
+    }
+    // The same validation apply() runs, so wire and in-process
+    // delivery accept exactly the same operations.
+    let checked = validate_op(op)
+    if checked is .Err(_) {
+        return .Err(match checked { .Err(m) => m, .Ok(_) => "invalid operation" })
+    }
+    .Ok(op)
 }
 
 pub fn encode_op(op: Op) -> str {
@@ -891,10 +1257,28 @@ pub fn Replica.export_state(r: Replica) -> str {
     })
 }
 
+// Rebuild a replica from export_state JSON. The stored log is replayed
+// through the same validation as live delivery, and the stored
+// seq/lamport/clock are checked against the replayed log instead of
+// trusted: a crafted state cannot poison the frontier (derived from
+// held operations only; the stored clock is syntax-checked and then
+// ignored), exhaust seq/lamport, duplicate outbox entries, or smuggle
+// in an operation apply() would reject. Any inconsistency is an Err
+// and no replica is returned.
 pub fn Replica.import_state(text: str) -> Result<Replica, str> {
     let wire = try { std.json.decode<StateWire>(text)? } catch { _ => return .Err("state is not valid sync JSON") }
     if wire.v != 1 { return .Err("unsupported state version: ${wire.v}") }
     if !is_valid_node_id(wire.node) { return .Err("bad node id in state: ${wire.node}") }
+    if VectorClock.decode(wire.clock) is .Err(_) {
+        return .Err("bad clock in state: ${wire.clock}")
+    }
+    if wire.seq > max_op_seq() { return .Err("state seq too large: ${wire.seq}") }
+    if wire.lamport > max_lamport() {
+        return .Err("state lamport too large: ${wire.lamport}")
+    }
+    if wire.seq > wire.lamport {
+        return .Err("state seq ${wire.seq} is ahead of lamport ${wire.lamport}")
+    }
     let r = Replica.new(wire.node)
     for w in wire.ops {
         let decoded = op_from_wire(w)
@@ -902,12 +1286,34 @@ pub fn Replica.import_state(text: str) -> Result<Replica, str> {
             return .Err(match decoded { .Err(m) => m, .Ok(_) => "bad operation" })
         }
         let op = match decoded { .Ok(o) => o, .Err(_) => r.log[0].clone() }
-        let _ = r.apply(op)
+        let outcome = r.apply_checked(op)
+        if outcome is .Err(_) {
+            return .Err(match outcome { .Err(m) => m, .Ok(_) => "bad operation" })
+        }
     }
+    // Stored counters may continue past the log (own operations held
+    // ahead of a gap), but only within the same drift/gap bounds live
+    // delivery enforces.
+    if wire.seq > r.clock.get(wire.node) + max_seq_gap() {
+        return .Err("state seq ${wire.seq} is too far ahead of the held frontier")
+    }
+    if wire.lamport > r.lamport + max_lamport_drift() {
+        return .Err("state lamport ${wire.lamport} is too far ahead of the replayed log")
+    }
+    if wire.seq > r.seq { r.seq = wire.seq }
+    if wire.lamport > r.lamport { r.lamport = wire.lamport }
     // Replay may have recorded conflicts again; the stored list is the
-    // authoritative history, so restore it exactly.
+    // authoritative history, so restore it exactly, after checking its
+    // shape.
     r.conflict_log = Vec.new<Conflict>()
     for c in wire.conflicts {
+        if c.key.is_empty() || c.key.len() > max_key_bytes()
+            || !is_valid_node_id(c.existing_node)
+            || !is_valid_node_id(c.incoming_node)
+            || !is_valid_node_id(c.winner_node)
+            || c.lamport > max_lamport() {
+            return .Err("bad conflict record in state for key: ${c.key}")
+        }
         r.conflict_log.push(Conflict {
             key: c.key.clone(),
             existing_value: c.existing_value.clone(),
@@ -922,15 +1328,19 @@ pub fn Replica.import_state(text: str) -> Result<Replica, str> {
     }
     r.outbox = Vec.new<Op>()
     for id in wire.outbox_ids {
-        for op in r.log {
-            if op.id == id { r.outbox.push(op.clone()) }
+        let queued = false
+        for q in r.outbox {
+            if q.id == id { queued = true }
         }
-    }
-    if wire.seq > r.seq { r.seq = wire.seq }
-    if wire.lamport > r.lamport { r.lamport = wire.lamport }
-    let clock = VectorClock.decode(wire.clock)
-    if clock is .Ok(_) {
-        r.clock.merge(match clock { .Ok(c) => c, .Err(_) => VectorClock.new() })
+        if queued { continue }
+        let found = false
+        for op in r.log {
+            if op.id == id {
+                found = true
+                r.outbox.push(op.clone())
+            }
+        }
+        if !found { return .Err("outbox id not in state log: ${id}") }
     }
     r.online = wire.online
     .Ok(r)
