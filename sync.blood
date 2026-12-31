@@ -22,7 +22,12 @@ namespace bloodstack_sync
 // operation arriving ahead of a gap (seq 5 before seq 3) joins the log
 // and the seen ranges, but does not advance the frontier past the gap,
 // so a later delta computed from the frontier still offers the missing
-// operations and the gap heals. An operation's own clock snapshot is
+// operations and the gap heals. The one exception is an operation
+// authored under the receiving replica's own effective id: ahead of
+// the next contiguous seq it is rejected retryably instead of
+// adopted, because adopting a claimed own seq counter is how one
+// crafted operation bricks local writes past every peer's gap bound.
+// An operation's own clock snapshot is
 // causal context for conflict detection only; it is never merged into
 // the frontier, so a crafted clock cannot claim operations the replica
 // does not hold.
@@ -319,6 +324,16 @@ pub struct Batch {
     pub from: str
     pub clock: str
     pub ops: Vec<Op>
+}
+
+// Result of decode_batch_partial(): the batch holding every
+// individually valid operation, plus how many wire operations were
+// rejected as invalid. The count is explicit so a poison operation
+// is never silently dropped -- and never blocks the valid
+// operations around it (head-of-line poisoning).
+pub struct PartialBatch {
+    pub batch: Batch
+    pub rejected: u64
 }
 
 // One inclusive range of per-node sequence numbers a replica holds in
@@ -633,11 +648,13 @@ pub fn VectorClock.decode(text: str) -> Result<VectorClock, str> {
 //
 // Beyond shape and size limits this enforces the invariants an honest
 // writer always satisfies: the clock snapshot contains exactly
-// node=seq for the operation itself, lamport is at least seq, and no
-// clock count exceeds lamport (the writer had observed every operation
-// its clock claims, so its lamport had already passed each of them).
-// A clock claiming another node far ahead therefore cannot ride in on
-// a small-lamport operation.
+// node=seq for the operation itself, lamport is at least seq, and
+// every other node's clock count is strictly below lamport (the
+// writer had observed every operation its clock claims -- each such
+// operation's lamport is at least its seq -- and ticked past it, so
+// its own lamport had already passed each claimed count). A clock
+// claiming another node at or past the writer's own lamport is
+// therefore forged causal context, rejected on every path.
 pub fn validate_op(op: Op) -> Result<bool, str> {
     if !is_valid_node_id(op.node) {
         return .Err("bad node id in operation: ${op.node}")
@@ -681,8 +698,8 @@ pub fn validate_op(op: Op) -> Result<bool, str> {
         return .Err("operation clock must contain ${op.node}=${op.seq}: ${op.clock}")
     }
     for e in decoded.entries {
-        if e.count > op.lamport {
-            return .Err("operation clock count ${e.node}=${e.count} exceeds lamport ${op.lamport}")
+        if e.node != op.node && e.count >= op.lamport {
+            return .Err("operation clock count ${e.node}=${e.count} is not below lamport ${op.lamport}")
         }
     }
     .Ok(true)
@@ -706,28 +723,37 @@ pub fn sha256_hex(text: str) -> str {
     hex_encode_vec(std.crypto.sha256(std.bytes.of_str(text)))
 }
 
+// One lowercase hex digit as a literal string. Building hex text
+// digit by digit avoids a Bytes buffer whose to_str() failure
+// would need a fallback value -- there is no safe fallback for a
+// digest or signature encoding, so none exists here.
+priv fn hex_digit(n: u8) -> str {
+    match n {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3",
+        4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b",
+        12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
 priv fn hex_encode_vec(digest: [u8; 32]) -> str {
-    let hex = "0123456789abcdef"
-    let buf = std.bytes.Bytes.new()
+    let out = ""
     let i: u64 = 0
     loop {
         if i >= 32 { break }
         let b = digest[i]
-        buf.push_byte(hex.byte((b >> 4).to_u64()))
-        buf.push_byte(hex.byte((b & 15).to_u64()))
+        out = "${out}${hex_digit(b >> 4)}${hex_digit(b & 15)}"
         i = i + 1
     }
-    buf.to_str() ?? ""
+    out
 }
 
 priv fn hex_encode_bytes(data: Vec<u8>) -> str {
-    let hex = "0123456789abcdef"
-    let buf = std.bytes.Bytes.new()
+    let out = ""
     for b in data {
-        buf.push_byte(hex.byte((b >> 4).to_u64()))
-        buf.push_byte(hex.byte((b & 15).to_u64()))
+        out = "${out}${hex_digit(b >> 4)}${hex_digit(b & 15)}"
     }
-    buf.to_str() ?? ""
+    out
 }
 
 priv fn hex_nibble(b: u8) -> Result<u8, str> {
@@ -1007,14 +1033,23 @@ pub fn Replica.rotate_epoch_with_entropy(mut r: Replica, entropy: Vec<u8>) -> Re
     let digest = sha256_hex(framed([
         "bloodstack-sync/epoch-entropy/v1", hex_encode_bytes(entropy),
     ]))
-    let suffix_buf = std.bytes.Bytes.new()
+    // First 24 hex digits of the digest, rebuilt digit by digit
+    // (digest is hex_encode output, so every byte is a hex digit;
+    // a non-digit would mean the encoder broke, and the resulting
+    // short suffix fails the node-id shape check below).
+    let suffix = ""
     let si: u64 = 0
     loop {
         if si >= 24 { break }
-        suffix_buf.push_byte(digest.byte(si))
+        let nibble = hex_nibble(digest.byte(si))
+        if nibble is .Ok(_) {
+            suffix = "${suffix}${hex_digit(match nibble { .Ok(v) => v, .Err(_) => 0 })}"
+        }
         si = si + 1
     }
-    let suffix = suffix_buf.to_str() ?? ""
+    if suffix.len() != 24 {
+        return .Err("epoch incarnation suffix could not be derived")
+    }
     let next = r.epoch + 1
     let candidate = "${r.node}-e${next}-${suffix}"
     if !is_valid_node_id(candidate) {
@@ -1863,12 +1898,21 @@ pub fn Replica.take_outbox(mut r: Replica) -> Vec<Op> {
 // Put operations back at the front of the outbox after a failed send,
 // skipping any already queued and any that fail validate_op, so a
 // crafted operation cannot enter the outbox through this path either.
+// Only this replica's own held operations may requeue: a foreign
+// operation (or one not in the log, or a fork variant of a held id)
+// would never be acked by exchange -- which acks only own delivered
+// operations -- and make_batch would send it under this replica's
+// name, so it is refused here instead of wedging pending forever.
 pub fn Replica.requeue_outbox(mut r: Replica, ops: Vec<Op>) {
     let queued_ids = std.Set.new<str>()
     for q in r.outbox { let _ = queued_ids.insert(q.id.clone()) }
     let out = Vec.new<Op>()
     for op in ops {
         if validate_op(op) is .Err(_) { continue }
+        if op.node != r.effective_id() { continue }
+        let held_digest = r.op_digest_of(op.id)
+        if held_digest is .None { continue }
+        if (held_digest ?? "") != op_digest(op) { continue }
         if queued_ids.insert(op.id.clone()) { out.push(op.clone()) }
     }
     for q in r.outbox { out.push(q.clone()) }
@@ -1974,16 +2018,29 @@ priv fn Replica.apply_checked_bounded(mut r: Replica, op: Op, enforce_bounds: bo
         // local writes brick and batch headers stop decoding, so a
         // new author beyond the bound is rejected (retryable only
         // by retiring authors / bootstrapping a fresh replica).
-        // Reserve one slot for the local effective id when it has
-        // not written yet. State-import replay bypasses this so
-        // legacy over-bound states still load for inspection.
-        let limit = if r.seen_max.get(r.effective_id()) > 0 {
-            max_clock_entries()
-        } else {
-            max_clock_entries() - 1
+        // Reserve slots for authors that must still be able to
+        // arrive: the local effective id when it has not written
+        // yet, and every declared member not yet seen. Without the
+        // member reservation, unknown (Sybil) authors arriving
+        // first under open membership fill all 1024 slots and the
+        // legitimate declared members are then rejected forever.
+        // State-import replay bypasses this so legacy over-bound
+        // states still load for inspection.
+        let seen_authors = std.Set.new<str>()
+        for e in r.seen_max.entries { let _ = seen_authors.insert(e.node.clone()) }
+        let reserved: u64 = 0
+        for member in r.members {
+            if member != op.node && !seen_authors.contains(member) {
+                reserved = reserved + 1
+            }
         }
-        if r.seen_max.entries.len() >= limit {
-            return .Err("too many distinct operation authors: ${r.seen_max.entries.len()} (max_clock_entries ${max_clock_entries()})")
+        let effective = r.effective_id()
+        if effective != op.node && !seen_authors.contains(effective)
+            && !r.members.contains(effective) {
+            reserved = reserved + 1
+        }
+        if r.seen_max.entries.len() + 1 + reserved > max_clock_entries() {
+            return .Err("too many distinct operation authors: ${r.seen_max.entries.len()} (max_clock_entries ${max_clock_entries()}, ${reserved} slots reserved for unseen declared members/local id)")
         }
     }
     if enforce_bounds && op.lamport > r.lamport + max_lamport_drift() {
@@ -2014,6 +2071,27 @@ priv fn Replica.apply_checked_bounded(mut r: Replica, op: Op, enforce_bounds: bo
     let frontier = r.clock.get(op.node)
     if enforce_bounds && op.seq > frontier + max_seq_gap() {
         return .Err("operation seq ${op.seq} is too far ahead of frontier ${frontier} for node ${op.node}")
+    }
+    if enforce_bounds && op.node == r.effective_id() {
+        // Own-id seq jump: accepting an operation authored under
+        // this replica's own effective id ahead of the next
+        // contiguous seq adopts its seq into the local counter
+        // (r.seq below), so one crafted op at seq=frontier+
+        // max_seq_gap() makes the next local write land past every
+        // fresh peer's gap bound -- a permanent one-packet brick.
+        // Fail closed instead: an own-id operation is accepted
+        // live only as the next seq after everything already
+        // minted/held contiguously. A legitimate out-of-order own
+        // operation is rejected retryably and applies once the
+        // missing predecessors arrive (delta sync keeps offering
+        // it, since the frontier never advanced past it).
+        // State-import replay is exempt: a pruned log legitimately
+        // resumes above seq 1, and import verifies the stored
+        // counters against the replay afterwards.
+        let next_own = if r.seq > frontier { r.seq + 1 } else { frontier + 1 }
+        if op.seq > next_own {
+            return .Err("operation seq ${op.seq} jumps ahead of own next seq ${next_own} for node ${op.node}; refusing to adopt a foreign seq counter")
+        }
     }
     // append_log records conflicts against the per-key causal
     // frontier (maximal operations), deduplicated by pair identity.
@@ -2618,6 +2696,15 @@ pub fn Replica.declare_members(mut r: Replica, nodes: Vec<str>) -> Result<bool, 
         return .Err("bad node id: ${effective}")
     }
     if seen.insert(effective.clone()) { out.push(effective) }
+    // The cap binds the final declared set, not just the input
+    // list: 1024 distinct non-local ids plus the auto-added local
+    // effective id would otherwise declare 1025 members, past
+    // max_members() and past the clock-entry bound every member
+    // author needs a slot in. Fail closed before any mutation
+    // (members, epoch, and acks stay exactly as they were).
+    if out.len() > max_members() {
+        return .Err("too many members: ${out.len()} including local id (max_members ${max_members()})")
+    }
     // Membership epoch: bump only when the set actually changes,
     // so re-declaring the same set (any order) is not a new
     // generation and does not invalidate acks or the guard.
@@ -3449,7 +3536,31 @@ pub fn encode_batch(batch: Batch) -> str {
     })
 }
 
+// Strict decode: one invalid operation rejects the whole batch.
+// This is the signed-batch path, where the signature attests the
+// exact operation set. For unsigned wire delivery where one poison
+// operation must not block the valid operations around it, use
+// decode_batch_partial() and apply its batch with apply_batch().
 pub fn decode_batch(text: str) -> Result<Batch, str> {
+    match decode_batch_inner(text, false) {
+        .Ok(partial) => .Ok(partial.batch),
+        .Err(m) => .Err(m),
+    }
+}
+
+// Partial decode: header, version, sender, clock, and the size
+// bounds still fail closed for the whole document, but an
+// individually invalid operation is counted in `rejected` and
+// skipped instead of poisoning the batch -- the wire counterpart
+// of apply_batch()'s per-operation rejection, so a sender retrying
+// the same batch makes progress on the valid operations instead of
+// wedging head-of-line forever. Never use this for signed batches:
+// dropping an operation would break what the signature attests.
+pub fn decode_batch_partial(text: str) -> Result<PartialBatch, str> {
+    decode_batch_inner(text, true)
+}
+
+priv fn decode_batch_inner(text: str, allow_partial: bool) -> Result<PartialBatch, str> {
     // Same byte bound apply_batch / encode_signed_batch enforce:
     // accepting a 64 MiB batch document here only to reject it
     // whole on apply is decode-work amplification.
@@ -3470,14 +3581,22 @@ pub fn decode_batch(text: str) -> Result<Batch, str> {
         return .Err("batch clock is not in canonical form: ${wire.clock}")
     }
     let ops = Vec.new<Op>()
+    let rejected: u64 = 0
     for w in wire.ops {
         let op = op_from_wire(w)
         if op is .Err(_) {
-            return .Err(match op { .Err(m) => m, .Ok(_) => "bad operation" })
+            if !allow_partial {
+                return .Err(match op { .Err(m) => m, .Ok(_) => "bad operation" })
+            }
+            rejected = rejected + 1
+            continue
         }
         ops.push(match op { .Ok(o) => o.clone(), .Err(_) => ops[0].clone() })
     }
-    .Ok(Batch { from: wire.from.clone(), clock: wire.clock.clone(), ops: ops })
+    .Ok(PartialBatch {
+        batch: Batch { from: wire.from.clone(), clock: wire.clock.clone(), ops: ops },
+        rejected: rejected,
+    })
 }
 
 // ---------- Ed25519 signing ----------

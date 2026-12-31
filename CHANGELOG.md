@@ -3,9 +3,22 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## [Unreleased]
+## Unreleased
 
-## [0.1.0] - 2026-12-31
+- Audit 2026-12-31 fixes (SYNC-01/05/07 + membership Sybil):
+  live apply rejects an own-effective-id operation ahead of the
+  next contiguous seq instead of adopting its seq counter (one
+  crafted op at the gap bound previously bricked local writes
+  permanently; rejected retryably, predecessors heal it via
+  delta) — this reverses the previous clone-adopts-gap-seq
+  behavior and its test. `decode_batch_partial` /
+  `PartialBatch` skip-and-count individually invalid wire
+  operations so one poison op cannot head-of-line block a batch
+  (strict `decode_batch` unchanged for signed batches).
+  `requeue_outbox` accepts only own held operations. The
+  distinct-author bound reserves slots for unseen declared
+  members, and `declare_members` caps the final set including
+  the auto-added local id at 1024.
 
 - External audit (2026-12-31) regression pins: the distinct-
   author bound reserves a clock slot for the local replica, so
@@ -241,6 +254,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
+
+## [0.1.0] - 2026-12-31
 
 ### Added
 
