@@ -14,10 +14,10 @@ wherever it prefers.
 
 ## Install
 
-Vendor the package and add it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
-```text
-deps: [{ name: "bloodstack_sync", path: "../bloodstack-sync" }]
+```blood
+Dep { name: "bloodstack_sync", source: .Path { path: "../bloodstack-sync" }, caps: [] }
 ```
 
 Requires Blood toolchain 0.0.28.
@@ -47,7 +47,10 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 Node ids must be unique across replicas that exchange operations, and
 use only letters, digits, `-` and `_` (`is_valid_node_id` checks the
-shape). Values are plain strings — encode structured data however the
+shape). Ids shaped `${base}-e${digits}` are reserved for epoch
+incarnations (`is_reserved_epoch_id`): a fresh replica cannot claim
+one as its base identity, because it would collide with `base`'s
+rotated clone. Values are plain strings — encode structured data however the
 application prefers.
 
 ## How merging works
@@ -64,12 +67,26 @@ never depends on.
   newer put after the delete revives it normally.
 - **Idempotent apply.** Re-applying an operation already in the log is
   a `Duplicate` and changes nothing, so transports may redeliver.
-- **Conflict detection.** When an incoming operation and the current
-  entry were written concurrently (neither vector clock dominates the
-  other) and they disagree, the merge still applies the LWW winner but
-  records a `Conflict` with both values and the winning node, for the
-  application to surface or reconcile. A sequential overwrite — the
-  writer had already seen the previous value — is not a conflict.
+- **Conflict detection.** Concurrent divergent writes (neither vector
+  clock dominates the other) are detected against the causal frontier
+  of maximal operations per key — not just the current entry, so a
+  concurrent write that already lost to a third write is still
+  recorded. The merge applies the LWW winner and records a `Conflict`
+  with a canonical pair identity (`id` is a SHA-256 digest over the key
+  and both operation ids in sorted order), both operations in full
+  (id, seq, lamport, clock, value), and the winner. The same divergence
+  detected from either merge direction deduplicates to one record, and
+  the open-conflict set is the same in every arrival order: a later
+  write that saw both sides marks the pair `resolved` with
+  `resolved_by` naming it. `open_conflicts()` lists unresolved pairs;
+  `resolve_conflict(id, .Some(value))` (or `.None` to delete) writes a
+  resolution operation that dominates both sides and propagates the
+  resolution to peers. Resolving an already-resolved conflict is an
+  error, so a stale resolution cannot clobber newer writes;
+  concurrent resolutions on two replicas converge by LWW and surface
+  as a fresh open conflict between the resolutions. A sequential overwrite — the writer had already
+  seen the previous value — is not a conflict, and neither are
+  concurrent identical writes or delete/delete.
 - **Delta sync.** A replica's vector clock is its *contiguous
   frontier*: counter `n` for a node means operations `1..n` from that
   node are all in the log. An operation arriving ahead of a gap
@@ -85,7 +102,10 @@ never depends on.
   writes): node-id shape, `id` matching `node:seq`, seq/lamport within
   bounds, lamport at least seq, key/value size limits, delete carrying
   an empty value, and a clock snapshot containing exactly `node=seq`
-  with no count above lamport. `apply` additionally bounds lamport
+  with no count above lamport, and the clock string must be in
+  canonical form (sorted, no zero-padding), so one semantic operation
+  has exactly one encoding and honest redelivery is always
+  `Duplicate`, never a fork. `apply` additionally bounds lamport
   drift and seq gap relative to the receiving replica, so one crafted
   operation cannot claim another node's frontier, win every key
   forever, or exhaust the local seq/lamport counters. An operation's
@@ -103,6 +123,18 @@ never depends on.
 (concurrent, existing entry kept), or `Rejected` (failed validation,
 nothing changed). `apply_batch` and `exchange` summarize a round as
 `SyncStats { applied, duplicates, stale, conflicts, rejected }`.
+`apply_batch` is partial-progress (valid operations apply, invalid
+ones are counted rejected) and measures the lamport-drift bound
+from the batch-start lamport, so stamps climbing by the drift bound
+per operation cannot ratchet the local clock in one delivery;
+far-ahead operations are rejected retryably for a later delta
+round. `apply_batch_atomic(batch)` / `apply_signed_batch_atomic`
+are the all-or-nothing forms: any rejection rolls the whole batch
+back (fork evidence recorded during the attempt is retained). A
+concurrent divergent operation against a compacted tombstone
+summary is `ConflictWon`/`ConflictLost`, exactly as against a live
+tombstone, so compaction timing cannot change the conflict set;
+`conflicts()` / `open_conflicts()` are sorted by canonical pair id.
 
 ## Offline outbox
 
@@ -142,23 +174,216 @@ operations.
 
 A network sync round is: ask the peer for its clock, send
 `encode_batch(make_delta_batch(peer_clock))`, decode and `apply_batch`
-whatever comes back, then `ack_outbox` the delivered ids.
+whatever comes back, then `ack_outbox` the delivered ids. Batches are
+bounded at `max_batch_ops()` (16384) operations and
+`max_batch_bytes()` (8 MiB encoded) — receivers reject oversized
+batches whole — so large deltas go through
+`make_delta_batches` / `make_delta_batches_ranges` /
+`make_batches` (outbox), which chunk by count and by estimated
+encoded size. A peer-supplied seen-range list past
+`max_seen_ranges()` (65536) or a hand-built peer clock past
+`max_clock_entries()` is refused (empty delta /
+`can_serve_delta` false) instead of forcing unbounded work.
+
+## Garbage collection
+
+Tombstone and log GC is causal-stability based. Declare the closed
+membership with `declare_members([effective ids])`, and record each
+member's ack frontier with `record_ack(node, clock)` — acks merge
+monotonically and are recorded automatically by `exchange` (in-process)
+and `apply_signed_batch` (verified signer); an unsigned batch header
+clock is never an ack. `stable_frontier()` is the element-wise minimum
+of all member acks: an operation it dominates has been seen by every
+member.
+
+- `compact_stable()` drops tombstones dominated by the stable frontier,
+  retaining a stamp summary per key unconditionally. Summary
+  pruning is the separate explicit `prune_gc_summaries()`, and it
+  is only safe under honest closed membership with no non-member
+  operation reaching `apply`: a Byzantine member (or outsider)
+  minting a stale-stamped put under a fresh operation id after
+  any proof would otherwise resurrect the key, and nothing can
+  distinguish that from a legitimate late write. Even the
+  explicit prune requires per-member proof — a held operation
+  from each other member whose clock dominates the delete at a
+  greater lamport, with all that member's earlier operations
+  already received here — never acks alone. A member that has
+  not acked blocks the tombstone drop (measured no-op);
+  undeclared membership is an error. Recording an ack for the
+  local effective id is refused (self stability is the local
+  frontier by definition), and acks are refused before
+  membership is declared, so a pre-membership ack cannot become
+  GC-trusted by declaring the node later.
+- `compact_tombstones(before_lamport)` is the legacy threshold form; it
+  retains the same stamp summary, so compacting early can no longer
+  resurrect a key — a late older put loses to the summary and is
+  `Stale`. Summaries persist in the state export.
+- `prune_log_stable()` removes log operations dominated by the stable
+  frontier (every member already holds them), retaining per-key winner
+  operations, outbox operations, and the lamport-maximum operation, plus
+  a content digest per pruned id so redelivery is `Duplicate` and a
+  forked redelivery is rejected. Frontier and seen ranges are unchanged.
+  A peer that does not hold pruned operations (new/non-member) must
+  bootstrap from `export_state()`; `can_serve_delta(peer_ranges)` checks.
+
+Closed membership can be enforced in code instead of promised by
+the caller: `declare_members_closed(ids)` (or
+`set_membership_guard(true)` after declaring) makes live `apply`
+reject operations authored outside the declared set, so a stale
+non-member put after summary pruning is `Rejected`, never a
+resurrection. `prune_gc_summaries_guarded()` refuses to prune
+unless that guard is on; prefer it over the legacy opt-in
+`prune_gc_summaries()`. The guard is an author allowlist, not
+authentication — pair it with signed batches, or a non-member can
+claim a member's node id on the unsigned path — and a Byzantine
+member can still write (that is what membership means).
+`membership_epoch()` counts membership generations: it increments
+only when the declared set actually changes, and the epoch, guard
+flag, and dropped-conflict count persist in the v4 state payload.
+Disabling the guard (`set_membership_guard(false)`) is explicit
+and re-opens the resurrection window for pruned summaries.
+
+Retiring a member (re-declaring without it) is how a permanently
+offline replica stops blocking GC; only retire a member that will never
+send again, because summary/log pruning assumes no sender outside
+the declared set. If a removed member later rejoins missing pruned
+operations, `exchange` counts the unservable pruned operations as
+rejected instead of silently reporting convergence; that peer must
+bootstrap from `export_state()`.
+
+## Signing and epochs
+
+Batches can be authenticated with Ed25519 (standard library crypto):
+`signing_public_key(seed)` derives the hex public key from a 32-byte
+seed the caller holds; `encode_signed_batch(batch, seed)` emits an
+envelope naming the signer, public key, and signature over the exact
+batch JSON; `decode_signed_batch(text, trusted)` verifies the signer is
+trusted (duplicate trusted entries for one signer are rejected), the
+key matches, the signature verifies, the batch sender equals the
+signer, and every operation is authored by the signer — a signed
+batch attests authorship, so relayed third-party operations go
+unsigned or with per-operation signatures. `apply_signed_batch`
+additionally records the verified header clock as the signer's ack,
+only when the batch applied with no rejections; replaying an old
+signed batch is idempotent (duplicates, monotonic ack) and cannot
+resurrect a key deleted since. `sign_op` / `verify_op_signature` do
+the same for single operations, `verify_op_signature_for(op, trusted,
+sig)` binds the key to the operation's author, and
+`export_state_signed` / `import_state_signed` for state documents
+(including recorded acks/membership). Signing proves authorship; it
+does not encrypt. Plain signed import does not check freshness: a
+replayed older signed state is a rollback. Use
+`import_state_signed_fresh(text, pub, expected_node, known_frontier)`
+to bind the state to its node and require its frontier to dominate
+the known frontier, rejecting stale/rolled-back states. Frontier
+dominance cannot see operations held ahead of a frontier gap, so
+when replacing a live replica prefer
+`import_state_signed_fresh_seen(text, pub, expected_node,
+expected_effective, known_frontier, known_seen_ranges,
+known_lamport)`, which also binds the effective id, lamport, and
+exact seen ranges. An empty signed batch is a pure ack
+attestation; like any ack it never prunes a GC summary without a
+held proof operation.
+
+Signed-by-default helpers are the recommended network path:
+`make_signed_batches(seed)` / `make_signed_delta_batches(clock,
+seed)` / `make_signed_delta_batches_ranges(ranges, seed)` on the
+sender and `apply_signed_batches_atomic(docs, trusted)` /
+`apply_signed_op(op, sig, trusted)` on the receiver. A signed
+delta containing relayed third-party operations errors and emits
+nothing (relay those with per-operation signatures); an unsigned
+document fed to the signed receiver, or an operation claiming a
+member's id but signed with another seed, fails closed with no
+state change. The unsigned `apply` / `apply_batch` /
+`encode_batch` paths remain for in-process or
+transport-authenticated use and are unauthenticated by design.
+
+A replica restored or cloned to run as a second live incarnation must
+rotate before writing: seq restarts under a fresh effective id while
+lamport, log, entries, and frontier are retained, so the clone cannot
+mint colliding operation ids. Deterministic `rotate_epoch()`
+(`node-e2`, `node-e3`, …, skipping ids already in history or
+declared as members/ack sources) lands two
+clones of the same snapshot on the same epoch; when more than one
+copy of a snapshot may live, use
+`rotate_epoch_with_entropy(entropy)` (at least 16 independent
+cryptographic bytes per clone), which mints
+`node-e<epoch>-<24 hex>` and persists in state export/import. The same applies after `load` recovers
+the `.bak` generation or an old signed state is imported: that is a
+rollback, so rotate before writing if the newer state may have sent
+operations. `effective_id()` names the current minting identity;
+membership, acks, and trusted keys use effective ids.
+
+Fork equivocation — one operation id presented with two contents —
+is rejected on every path and recorded as `ForkEvidence`
+(`forks()` / `fork_count()`, with `op_digest_of(id)` for comparing
+holdings without moving operations). `exchange` compares overlapping
+holdings explicitly, because seen ranges alone cannot see a fork
+(both sides claim the same seq), counts forked ids as rejected, and
+never acks a rejected operation out of the sender's outbox. The held
+side always wins locally, so replicas that accepted opposite sides
+stay divergent until an operator resolves it (retire the forked
+identity, re-bootstrap); evidence persists in state export/import,
+with the held digest verified against the held operation on import.
 
 ## Persistence
 
 `export_state()` serializes the full replica — operation log, outbox
-membership, recorded conflicts, clocks, online flag — as one JSON
-document; `Replica.import_state(text)` rebuilds the replica by
-replaying the log through the same validation as live delivery, with
-sequence numbers continuing without reusing operation ids. Stored
-seq/lamport are checked against the replayed log within the same
-drift/gap bounds, the stored clock is syntax-checked and then ignored
-(the frontier is derived from held operations), duplicate outbox ids
-dedupe, and unknown outbox ids are an error — a crafted state file
-cannot poison the frontier or exhaust the counters. `save(path)` /
-`Replica.load(path)` are thin file wrappers around that pair. Entries
-are always derived from the log, so the log is the single source of
-truth.
+membership, conflicts with identity, membership/acks, GC stamp
+summaries, pruned ranges/digests, epoch/incarnation, fork evidence,
+clocks, online flag, membership epoch/guard, dropped-conflict
+count — as a v2
+JSON envelope with a v4 payload (v3/v2/v1 payloads still import,
+guard off and epoch 0; older
+binaries reject v4 payloads instead of dropping the new fields) `{"v":2,"checksum":<sha256 hex>,"state":<payload>}` where
+the checksum covers the exact payload bytes. `Replica.import_state(text)`
+verifies the checksum before parsing, replays the log through the same
+validation as live delivery, and checks stored seq/lamport/frontier
+against the replayed log plus pruned ranges — a corrupted or crafted
+state cannot poison the frontier, exhaust the counters, resurrect a
+compacted tombstone, or smuggle in an operation `apply` would reject.
+Legacy v1 state documents still import through `import_state`
+(conflicts get synthesized identity) for explicit migration;
+`Replica.import_state_strict(text)` accepts only the checksummed
+envelope. GC stamp summaries in a state document must name a
+delete the document actually holds (log or pruned digest) and
+cannot be ahead of the state lamport. Sequence numbers continue
+without reusing operation ids.
+
+A single state document is capped at `max_state_bytes()` (64 MiB)
+on import, so a larger state — which `export_state()` emits
+happily — moves chunked: `export_state_chunked()` /
+`export_state_chunks(chunk_bytes)` split the exact export text
+into bounded JSON chunk documents (default 1 MiB of data each,
+at most `max_state_chunks()` chunks, reassembled at most
+`max_chunked_state_bytes()`, 512 MiB), and
+`Replica.import_state_chunks(docs)` reassembles them in any order,
+checking every bound, the per-chunk and whole-state SHA-256, and
+manifest agreement before the strict envelope import runs.
+Missing, duplicate, tampered, or mixed-manifest chunk sets fail
+closed. Unsigned chunks prove integrity, not authorship;
+`export_state_chunked_signed(seed)` /
+`Replica.import_state_chunks_signed_fresh(docs, pub, node,
+frontier)` sign the manifest, bind it to the signer's effective
+id, and reject rollback — and the unsigned import refuses signed
+chunks rather than ignoring their signature. Reassembly holds
+several copies of the document in memory, so the 512 MiB cap is
+an allocation bound, not a memory guarantee; prune the log
+before bootstrapping very large states.
+
+`save(path)` writes atomically (`write_atomic`: temp file plus rename,
+so a crash leaves the old or the new state, never a torn file) and keeps
+the previous generation at `<path>.bak` — only when that previous
+main file is checksum-valid, so a corrupt main never overwrites the
+last recoverable backup. `Replica.load(path)` accepts only the
+checksummed envelope format (a substituted legacy v1 document does
+not load) and falls back to the backup generation when the main
+file is corrupt; because recovery rolls seq back, `load` then
+rotates the epoch automatically so no operation id is reused.
+`load_with_recovery(path)` reports whether recovery happened and
+leaves the rotate-versus-heal-by-sync choice to the caller.
+Entries are always derived from the log, so the log is the single source
+of truth.
 
 ## API
 
@@ -177,16 +402,31 @@ truth.
 | `r.set_online(bool)` / `r.is_online()` | Connectivity flag gating the outbox and `exchange`. |
 | `r.pending_count()` / `r.pending_ops()` | Offline outbox inspection. |
 | `r.take_outbox()` / `r.requeue_outbox(ops)` / `r.ack_outbox(ids)` | Drain, restore after a failed send, acknowledge delivery. |
-| `r.apply(op)` / `r.apply_checked(op)` / `r.apply_batch(batch)` | Merge remote operations with validation; outcome / outcome-or-reason / stats. |
+| `r.apply(op)` / `r.apply_checked(op)` / `r.apply_batch(batch)` / `r.apply_batch_atomic(batch)` | Merge remote operations with validation; outcome / outcome-or-reason / stats; atomic form is all-or-nothing. |
 | `validate_op(op)` | Stateless operation validation shared by every entry path. |
 | `exchange(mut a, mut b)` | One bidirectional in-process sync round. |
 | `r.make_batch()` / `r.make_delta_batch(peer_clock)` / `r.make_delta_batch_ranges(peer_ranges)` | Outbox batch / frontier delta / exact ranges delta. |
+| `r.make_delta_batches(peer_clock)` / `r.make_delta_batches_ranges(peer_ranges)` / `r.make_batches()` | Deltas/outbox chunked to `max_batch_ops()` and `max_batch_bytes()`. |
 | `encode_batch` / `decode_batch` / `encode_op` / `decode_op` | JSON wire format. |
-| `r.conflicts()` / `r.conflict_count()` / `r.clear_conflicts()` | Recorded concurrent divergences. |
-| `r.clock()` / `r.lamport_now()` / `r.node_id()` | Clock snapshots and identity. |
-| `r.export_state()` / `Replica.import_state(text)` | Full-state JSON round trip. |
-| `r.save(path)` / `Replica.load(path)` | State file wrappers. |
-| `r.compact_tombstones(before_lamport)` | Drop old tombstones; see limits. |
+| `signing_public_key(seed)` / `encode_signed_batch(batch, seed)` / `decode_signed_batch(text, trusted)` | Ed25519 signed batches against a trusted-key list. |
+| `r.apply_signed_batch(text, trusted)` / `r.apply_signed_batch_atomic(text, trusted)` | Verify + apply a signed batch; records the signer's ack; atomic form rolls back on any rejection. |
+| `r.make_signed_batches(seed)` / `r.make_signed_delta_batches(clock, seed)` / `r.make_signed_delta_batches_ranges(ranges, seed)` | Signed-by-default sender helpers; foreign-authored delta operations error, nothing emitted. |
+| `r.apply_signed_batches(docs, trusted)` / `r.apply_signed_batches_atomic(docs, trusted)` / `r.apply_signed_op(op, sig, trusted)` | Signed-by-default receiver helpers; atomic form rolls the whole sequence back. |
+| `sign_op(op, seed)` / `verify_op_signature(op, pub, sig)` / `verify_op_signature_for(op, trusted, sig)` | Single-operation signatures; `_for` binds the trusted key to the author. |
+| `r.forks()` / `r.fork_count()` / `r.op_digest_of(id)` | Fork-equivocation evidence and held-operation digests. |
+| `r.conflicts()` / `r.open_conflicts()` / `r.resolve_conflict(id, value)` / `r.clear_conflicts()` | Conflict history with pair identity, open set, propagating resolution. |
+| `r.clock()` / `r.lamport_now()` / `r.node_id()` / `r.effective_id()` / `r.epoch()` | Clock snapshots and identity. |
+| `r.rotate_epoch()` / `r.rotate_epoch_with_entropy(entropy)` | New incarnation identity for a restored/cloned replica; entropy form for same-snapshot clones. |
+| `r.declare_members(ids)` / `r.record_ack(node, clock)` / `r.stable_frontier()` | Membership, ack frontiers, causal-stability frontier. |
+| `r.declare_members_closed(ids)` / `r.set_membership_guard(bool)` / `r.membership_epoch()` / `r.membership_guard_enabled()` | Closed-membership guard: live apply rejects non-member authors; epoch counts set changes. |
+| `r.compact_stable()` / `r.prune_gc_summaries_guarded()` / `r.prune_gc_summaries()` / `r.prune_log_stable()` / `r.gc_stamp_count()` / `r.pruned_count()` / `r.can_serve_delta(ranges)` | Causal-stability tombstone/log GC; guarded summary prune requires the membership guard. |
+| `r.conflicts_dropped()` / `r.conflict_log_full()` | Conflict-cap loss observability (dropped recording attempts). |
+| `r.export_state()` / `Replica.import_state(text)` / `Replica.import_state_strict(text)` | Checksummed full-state JSON round trip (v1 importable via `import_state`; strict form rejects v1 downgrade). |
+| `r.export_state_signed(seed)` / `Replica.import_state_signed(text, pub)` / `Replica.import_state_signed_fresh(text, pub, node, frontier)` / `Replica.import_state_signed_fresh_seen(text, pub, node, effective, frontier, seen_ranges, lamport)` | Signed state export/import; fresh forms reject rollback/wrong node, seen form also binds gap holdings/incarnation/lamport. |
+| `r.export_state_chunked()` / `r.export_state_chunks(n)` / `Replica.import_state_chunks(docs)` | Chunked state transfer past the 64 MiB single-document cap; any order, checksum-bound. |
+| `r.export_state_chunked_signed(seed)` / `r.export_state_chunks_signed(seed, n)` / `Replica.import_state_chunks_signed(docs, pub)` / `Replica.import_state_chunks_signed_fresh(docs, pub, node, frontier)` | Signed chunked state; manifest signed, signer-bound, fresh form rejects rollback. |
+| `r.save(path)` / `Replica.load(path)` / `Replica.load_with_recovery(path)` | Atomic save with `.bak` generation; load with recovery. |
+| `r.compact_tombstones(before_lamport)` | Legacy threshold compaction; retains stamp summaries. |
 | `VectorClock.new/tick/merge/compare/dominates/is_concurrent/encode/decode` | Vector clock operations. `compare` yields `Equal`/`Before`/`After`/`Concurrent`. |
 | `Lamport.new/tick/observe/now` | Lamport clock operations. |
 | `is_valid_node_id(node)` | Node-id shape check. |
@@ -217,7 +457,7 @@ wire bytes=614
 blood test
 ```
 
-39 tests cover both clocks, the operation log, offline queue behavior,
+92 tests cover both clocks, the operation log, offline queue behavior,
 LWW ordering in both arrival orders, tombstones, conflict detection
 (put/put and delete/put), delta batches, frontier-gap healing (gap
 arrival, stepwise frontier, permuted delivery, dropped-operation
@@ -227,7 +467,39 @@ oversized key/value, delete-with-value), drift/gap redelivery after
 catch-up, local-write validation, batch-header validation, wire and
 state-import rejection, clock ceiling saturation, JSON round trips,
 state export/import, file save/load, tombstone compaction, and
-three-replica convergence.
+three-replica convergence — plus causal-stability GC (membership/ack
+gating, summary resurrection guard, summary pruning, legacy compaction
+across export/import), log pruning with fork checks and delta-serving
+checks, conflict identity (three-writer permutation invariance,
+cross-direction dedupe, resolution propagation, superseded pairs),
+state checksum tamper/truncation rejection, atomic save with backup
+recovery, Ed25519 op/batch/state signing with untrusted/wrong-key/
+forged negative tests, epoch rotation for cloned replicas, oversized
+batch rejection, and a 20,000-operation chunked sync plus 5,000-write
+hot-key scale test — plus differential-review regressions: fork
+equivocation evidence and exchange detection with rejected-outbox
+retention, ack forgery (understated ack cannot prune a GC summary,
+self-ack refused), duplicate-entry clocks and noncanonical clock
+rejection, adjacent/overlapping peer ranges, conflict-resolution
+races (stale resolution refused, concurrent resolutions converge),
+signed-batch replay and foreign-authorship rejection, reserved
+epoch ids and rotation skipping known incarnations, GC proof ahead
+of a frontier gap, and pruned drift-chain state import — plus
+differential r3 regressions: fork-evidence persistence, same-snapshot
+clone rotation with entropy, Byzantine stale-stamp resurrection
+after `compact_stable`, signed-state rollback/wrong-node rejection,
+membership change mid-sync (pre-membership ack smuggling, removed
+member ack, unservable pruned delta signalling), delta byte-size
+amplification bounds, and clock actor-spoof dominance claims —
+plus differential r4 regressions: signed fresh-seen gap rollback,
+conflict-lamport clock bricking, rotate into a declared member
+identity, prune-rebuild spoof suppression, distinct-author
+bricking, encoded byte bound on decode/signed/apply, and signed
+ack claims versus GC summary proof — plus residual r5 coverage:
+chunked (signed) state past 64 MiB with tamper/missing/duplicate/
+mixed-manifest rejection, signed-by-default spoof/relay rejection,
+closed-membership guarded prune anti-resurrection, and conflict-cap
+drop observability.
 
 ## Limits
 
@@ -235,26 +507,54 @@ three-replica convergence.
   text merging: concurrent edits to the same key keep one whole value
   and record the other as a conflict. Richer CRDT types are future
   work, not part of this package yet.
-- The operation log grows without bound. `compact_tombstones` drops
-  tombstone entries, but the log itself is retained for delta sync and
-  duplicate detection; long-lived replicas need a snapshot/pruning
-  policy from the caller. Dropping a tombstone before every peer has
-  synced past it lets a late older put revive the key.
-- No transport, authentication, or encryption: batches are plain JSON
-  and any peer that can deliver a batch can write well-formed
-  operations. Validation bounds the damage a crafted operation can do
-  to clocks and counters, but it is not authentication. Sign or
-  encrypt at the transport layer if the deployment needs it.
+- The log and tombstones are bounded by causal-stability GC
+  (`compact_stable` / `prune_log_stable`) only once membership is
+  declared and members ack; a member that never acks blocks GC until
+  retired, a member that never writes after seeing a delete keeps
+  that key's GC summary retained, and per-key winner operations plus
+  retained GC summaries / pruned digests are kept by design.
+  Summaries are retained unless the caller explicitly prunes
+  them. `prune_gc_summaries_guarded()` requires the
+  closed-membership guard, so a stale non-member put is rejected
+  instead of resurrecting the key; the legacy
+  `prune_gc_summaries()` still assumes honest closed membership
+  with no non-member operation reaching `apply`, and after that
+  opt-in prune an outsider (or a Byzantine member, under either
+  form) can resurrect a key with a stale-stamp put under a fresh
+  id. Peers outside the declared membership bootstrap from state
+  export, not deltas. Conflict history is capped at
+  `max_conflicts()` records; past the cap, recording attempts are
+  dropped and counted by `conflicts_dropped()` — convergence is
+  unaffected, history is. Single-document state import caps at
+  64 MiB and chunked state at 512 MiB reassembled.
+- At most `max_clock_entries()` (1024) distinct operation authors
+  (including the local effective id) can be held live; a new author
+  past the bound is rejected so causal snapshots and batch headers
+  stay decodable. Larger deployments shard by replica set.
+- No transport or encryption. Unsigned batches are plain JSON and any
+  peer that can deliver one can write well-formed operations;
+  validation bounds the damage a crafted operation can do to clocks
+  and counters, but it is not authentication. Use the
+  signed-by-default helpers (`make_signed_delta_batches` /
+  `apply_signed_batches_atomic`) for authorship and
+  encrypt at the transport layer for confidentiality.
 - Drift/gap bounds mean a peer more than `max_lamport_drift()` /
   `max_seq_gap()` (about one million) operations ahead must be caught
   up to in stages: far-ahead operations are rejected until redelivered
   within bounds, which delta sync does automatically.
-- Node ids must stay unique and stable per replica. Two live replicas
-  sharing a node id will mint colliding operation ids.
+- Node ids must stay unique per live incarnation. Two live replicas
+  sharing an effective id will mint colliding operation ids (detected
+  as forks on merge, recorded as fork evidence, but not auto-healed:
+  opposite sides of a fork stay divergent until an operator retires
+  one identity); a restored/cloned replica must `rotate_epoch()`
+  before writing alongside the original, and only one live copy per
+  snapshot may rotate to a given epoch. Base ids shaped
+  `${base}-e${digits}` are reserved and cannot mint in epoch 1.
 - One `Replica` value is single-owner state; concurrent access from
   multiple processes to the same state file is not coordinated.
-- Conflict history is recorded per merge direction, so the same
-  divergence can appear once on each replica that merges it.
+- Conflict history is deduplicated by pair identity on each replica;
+  a pair superseded before both sides arrive may never be recorded,
+  while the open-conflict set is arrival-order independent either way.
 
 ## License
 

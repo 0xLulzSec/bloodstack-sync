@@ -711,6 +711,8 @@ test "state import rejects poisoned counters and clocks" {
     assert Replica.import_state(bad_clock) is .Err(_)
     let seq_ahead = "{\"v\":1,\"node\":\"node-a\",\"seq\":5,\"lamport\":1,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[]}"
     assert Replica.import_state(seq_ahead) is .Err(_)
+    let lamport_ahead = "{\"v\":1,\"node\":\"node-a\",\"seq\":0,\"lamport\":5,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[]}"
+    assert Replica.import_state(lamport_ahead) is .Err(_)
     let bad_op = "{\"v\":1,\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"clock\":\"node-a=1\",\"online\":true,\"ops\":[{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1,node-b=999999\",\"wall_ms\":0}],\"outbox_ids\":[],\"conflicts\":[]}"
     assert Replica.import_state(bad_op) is .Err(_)
     let unknown_outbox = "{\"v\":1,\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"clock\":\"node-a=1\",\"online\":true,\"ops\":[{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}],\"outbox_ids\":[\"node-a:9\"],\"conflicts\":[]}"
@@ -736,4 +738,1717 @@ test "clocks saturate at the ceiling instead of wrapping" {
     assert clock.get("node-a") == max_clock_count()
     assert clock.tick("node-a") == max_clock_count()
     assert VectorClock.decode("node-a=9223372036854775808") is .Err(_)
+}
+
+// ---------- causal-stability GC, conflicts, persistence, signing ----------
+
+test "compact stable requires membership and acks" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "v")
+    let _ = a.delete("k")
+    // Undeclared membership: stability unproven, explicit error.
+    assert a.compact_stable() is .Err(_)
+    assert a.prune_log_stable() is .Err(_)
+    assert a.tombstone_count() == 1
+    // Declared but peer has not acked: measured no-op.
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    assert a.compact_stable() is .Ok(0)
+    assert a.tombstone_count() == 1
+    assert a.stable_frontier().encode() == ""
+    // Ack from a non-member is rejected; acks never regress.
+    assert a.record_ack("node-z", b.clock()) is .Err(_)
+    let _ = exchange(mut a, mut b)
+    assert a.stable_frontier().get("node-a") == 2
+    let stale_ack = VectorClock.new()
+    let _ = stale_ack.tick("node-a")
+    assert a.record_ack("node-b", stale_ack) is .Ok(_)
+    assert a.stable_frontier().get("node-a") == 2
+    // Now every member has acked seeing the delete: GC drops the
+    // tombstone entry, but the stamp summary is retained -- an ack
+    // alone is a claim, not proof b has no hidden concurrent put.
+    assert a.compact_stable() is .Ok(1)
+    assert a.tombstone_count() == 0
+    assert a.gc_stamp_count() == 1
+    assert a.get("k") is .None
+    // b writes after seeing the delete and that proof operation is
+    // received here: compact_stable still retains the summary;
+    // only the explicit opt-in prune removes it.
+    let _ = b.put("proof", "seen-delete")
+    let _ = exchange(mut a, mut b)
+    assert a.compact_stable() is .Ok(0)
+    assert a.gc_stamp_count() == 1
+    assert a.prune_gc_summaries() is .Ok(1)
+    assert a.gc_stamp_count() == 0
+    assert a.get("k") is .None
+}
+
+test "gc summary stops resurrection until stability prunes it" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let seed = a.put("seed", "s")
+    assert b.apply(seed) is .Applied
+    let old_put = b.put("k", "old")
+    let _ = a.put("x", "1")
+    let del = a.delete("k")
+    // b sees the delete, but a has not received b's older put.
+    let _ = b.apply_batch(a.make_delta_batch(b.clock()))
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    assert a.record_ack("node-b", b.clock()) is .Ok(_)
+    assert a.compact_stable() is .Ok(1)
+    assert a.tombstone_count() == 0
+    // Summary retained: b's acked own operation is not received here.
+    assert a.gc_stamp_count() == 1
+    // The late older put is Stale, never a resurrection.
+    assert a.apply(old_put) is .ConflictLost
+    assert a.get("k") is .None
+    assert a.apply(old_put) is .Duplicate
+    // After exchange the acked operations are received, but b has
+    // not yet written after seeing the delete, so the summary is
+    // still retained (acks alone never prune it).
+    let _ = exchange(mut a, mut b)
+    assert a.compact_stable() is .Ok(0)
+    assert a.gc_stamp_count() == 1
+    // b's post-delete write is the proof for the explicit prune:
+    // summary pruned, key stays deleted, old put is Duplicate.
+    let _ = b.put("proof", "seen-delete")
+    let _ = exchange(mut a, mut b)
+    assert a.compact_stable() is .Ok(0)
+    assert a.gc_stamp_count() == 1
+    assert a.prune_gc_summaries() is .Ok(1)
+    assert a.gc_stamp_count() == 0
+    assert a.get("k") is .None
+    assert a.apply(old_put) is .Duplicate
+    let _ = del
+}
+
+test "legacy compaction retains summary across export import" {
+    let r = Replica.new("node-a")
+    let _ = r.put("k", "v")
+    let _ = r.delete("k")
+    // Compacting before any peer sync is resurrection-safe now.
+    assert r.compact_tombstones(99) == 1
+    assert r.tombstone_count() == 0
+    assert r.gc_stamp_count() == 1
+    let older = crafted("node-b", 1, 1, "k", "zombie", "node-b=1")
+    assert r.apply(older) is .ConflictLost
+    assert r.get("k") is .None
+    // Export/import does not bring the tombstone back, and the
+    // summary still guards the key afterwards.
+    let restored = Replica.import_state(r.export_state())
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.tombstone_count() == 0
+    assert back.gc_stamp_count() == 1
+    assert back.get("k") is .None
+    let older2 = crafted("node-c", 1, 1, "k", "zombie", "node-c=1")
+    assert back.apply(older2) is .ConflictLost
+    assert back.get("k") is .None
+    // A genuinely newer put revives the key and retires the summary.
+    let newer = back.put("k", "alive")
+    assert newer.lamport > 2
+    assert (back.get("k") ?? "") == "alive"
+    assert back.gc_stamp_count() == 0
+}
+
+test "log pruning under stability keeps frontier and fork checks" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let first = a.put("k", "v1")
+    let _ = a.put("k", "v2")
+    let _ = a.put("k", "v3")
+    let _ = a.put("other", "x")
+    let _ = exchange(mut a, mut b)
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    let ranges_before = a.seen_ranges()
+    let pruned = a.prune_log_stable()
+    assert pruned is .Ok(_)
+    let pruned_n = match pruned { .Ok(v) => v, .Err(_) => 0 }
+    assert pruned_n >= 2
+    assert a.pruned_count() == pruned_n
+    assert a.log_len() + pruned_n == 4
+    assert a.frontier("node-a") == 4
+    assert a.seen_ranges().len() == ranges_before.len()
+    assert a.seen_ranges()[0].hi == 4
+    assert (a.get("k") ?? "") == "v3"
+    // Redelivery of a pruned operation is Duplicate; a forked
+    // redelivery is still rejected via the retained digest.
+    assert a.apply(first) is .Duplicate
+    let fork = first.clone()
+    fork.value = "forked"
+    assert a.apply(fork) is .Rejected
+    // Members hold pruned operations; a fresh peer cannot be served
+    // a delta and must bootstrap from state.
+    assert a.can_serve_delta(b.seen_ranges())
+    assert !a.can_serve_delta(Vec.new<SeenRange>())
+    // Pruning survives export/import; seq continues without reuse.
+    let restored = Replica.import_state(a.export_state())
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.log_len() == a.log_len()
+    assert back.pruned_count() == pruned_n
+    assert back.frontier("node-a") == 4
+    assert (back.get("k") ?? "") == "v3"
+    assert back.apply(first) is .Duplicate
+    let next = back.put("after", "prune")
+    assert next.id == "node-a:5"
+}
+
+test "conflict identity is permutation invariant for three writers" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let c = Replica.new("node-c")
+    let ops = [a.put("k", "from-a"), b.put("k", "from-b"), c.put("k", "from-c")]
+    let perms = [
+        [0u64, 1, 2], [0u64, 2, 1], [1u64, 0, 2],
+        [1u64, 2, 0], [2u64, 0, 1], [2u64, 1, 0],
+    ]
+    let expected_ids = ""
+    for perm in perms {
+        let r = Replica.new("node-r")
+        for idx in perm {
+            let _ = r.apply(ops[idx])
+        }
+        assert (r.get("k") ?? "") == "from-c"
+        assert r.conflict_count() == 3
+        assert r.open_conflict_count() == 3
+        let ids = Vec.new<str>()
+        for conflict in r.conflicts() {
+            ids.push(conflict.id.clone())
+            assert conflict.winner_op_id == conflict.existing_op_id
+                || conflict.winner_op_id == conflict.incoming_op_id
+            assert conflict.id == conflict_id(
+                conflict.key, conflict.existing_op_id, conflict.incoming_op_id)
+        }
+        ids.sort()
+        let joined = std.text.join(ids, ",")
+        if expected_ids.is_empty() {
+            expected_ids = joined
+        } else {
+            assert joined == expected_ids
+        }
+    }
+}
+
+test "conflict dedupes across directions and resolves by write" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "from-a")
+    let _ = b.put("k", "from-b")
+    let _ = exchange(mut a, mut b)
+    assert a.conflict_count() == 1
+    assert b.conflict_count() == 1
+    // Same canonical identity on both sides of the merge.
+    assert a.conflicts()[0].id == b.conflicts()[0].id
+    assert a.conflicts()[0].existing_op_id == "node-a:1"
+    assert a.conflicts()[0].incoming_op_id == "node-b:1"
+    assert a.conflicts()[0].winner_op_id == "node-b:1"
+    assert a.open_conflict_count() == 1
+    assert a.resolve_conflict("no-such-id", .Some("x")) is .Err(_)
+    let resolution = a.resolve_conflict(a.conflicts()[0].id, .Some("merged"))
+    assert resolution is .Ok(_)
+    assert a.open_conflict_count() == 0
+    assert a.conflicts()[0].resolved
+    assert a.conflicts()[0].resolved_by == "node-a:2"
+    assert (a.get("k") ?? "") == "merged"
+    // The resolution propagates: b marks its copy resolved too.
+    let _ = exchange(mut a, mut b)
+    assert (b.get("k") ?? "") == "merged"
+    assert b.open_conflict_count() == 0
+    assert b.conflicts()[0].resolved_by == "node-a:2"
+}
+
+test "superseded conflict pair leaves no open conflict in any order" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let op_a = a.put("k", "from-a")
+    let op_b = b.put("k", "from-b")
+    let c = Replica.new("node-c")
+    let _ = c.apply(op_a)
+    let _ = c.apply(op_b)
+    let op_c = c.put("k", "from-c")
+    // Resolver last: pair recorded, then marked resolved.
+    let d = Replica.new("node-d")
+    let _ = d.apply(op_a)
+    let _ = d.apply(op_b)
+    assert d.open_conflict_count() == 1
+    let _ = d.apply(op_c)
+    assert d.open_conflict_count() == 0
+    assert d.conflict_count() == 1
+    assert d.conflicts()[0].resolved_by == op_c.id
+    // Resolver first: the pair is never maximal, nothing stays open.
+    let e = Replica.new("node-e")
+    let _ = e.apply(op_c)
+    let _ = e.apply(op_a)
+    let _ = e.apply(op_b)
+    assert e.open_conflict_count() == 0
+    assert (e.get("k") ?? "") == "from-c"
+    assert (d.get("k") ?? "") == "from-c"
+    // Concurrent identical writes and delete/delete do not conflict.
+    let f = Replica.new("node-f")
+    let g = Replica.new("node-g")
+    let _ = f.put("same", "v")
+    let _ = g.put("same", "v")
+    let _ = f.delete("gone")
+    let _ = g.delete("gone")
+    let _ = exchange(mut f, mut g)
+    assert f.conflict_count() == 0
+    assert g.conflict_count() == 0
+}
+
+test "state checksum detects tampering and truncation" {
+    assert sha256_hex("abc")
+        == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let a = Replica.new("node-a")
+    let _ = a.put("title", "kept")
+    let text = a.export_state()
+    assert text.contains("\"checksum\"")
+    assert Replica.import_state(text) is .Ok(_)
+    // Flip payload content: checksum no longer matches.
+    assert Replica.import_state(text.replace("kept", "xept")) is .Err(_)
+    // A well-formed but wrong checksum is rejected too.
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert Replica.import_state(
+        "{\"v\":2,\"checksum\":\"${zeros}\",\"state\":\"{}\"}") is .Err(_)
+    // Truncated and garbage documents are rejected whole.
+    assert Replica.import_state(text.replace("kept", "kept\",\"x\":1")) is .Err(_)
+    assert Replica.import_state("{\"v\":2,\"checksum\":\"00\",\"state\":\"{}\"}") is .Err(_)
+    assert Replica.import_state("{\"v\":9,\"checksum\":\"\",\"state\":\"\"}") is .Err(_)
+}
+
+test "save is atomic with backup generation recovery" {
+    provide { std.sys.MemFs } {
+        let a = Replica.new("node-a")
+        let _ = a.put("title", "first")
+        a.save("sync-state.json")?
+        let _ = a.put("title", "second")
+        a.save("sync-state.json")?
+        let loaded = Replica.load_with_recovery("sync-state.json")?
+        assert !loaded.1
+        assert (loaded.0.get("title") ?? "") == "second"
+        // Corrupt the main file: load recovers the previous
+        // generation and reports it.
+        std.sys.write_text("sync-state.json", "torn write garbage")?
+        let recovered = Replica.load_with_recovery("sync-state.json")?
+        assert recovered.1
+        assert (recovered.0.get("title") ?? "") == "first"
+        // Corrupt both generations: explicit failure, no replica.
+        std.sys.write_text("sync-state.json.bak", "also garbage")?
+        let outcome = try {
+            let r = Replica.load("sync-state.json")?
+            r.get("title") ?? "none"
+        } catch { _ => "failed" }
+        assert outcome == "failed"
+    }
+}
+
+priv fn test_seed(start: u8) -> Vec<u8> {
+    let seed = Vec.new<u8>()
+    let i: u8 = 0
+    loop {
+        if i >= 32 { break }
+        seed.push(start + i)
+        i = i + 1
+    }
+    seed
+}
+
+test "ed25519 op and batch signing with trusted keys" {
+    let seed = test_seed(1)
+    let other_seed = test_seed(101)
+    let public_key = signing_public_key(seed)
+    assert public_key is .Ok(_)
+    let pub_hex = match public_key { .Ok(v) => v, .Err(_) => "" }
+    assert pub_hex.len() == 64
+    assert signing_public_key([1u8, 2, 3]) is .Err(_)
+    let a = Replica.new("node-a")
+    let op = a.put("title", "signed")
+    let signature = sign_op(op, seed)
+    assert signature is .Ok(_)
+    let sig_hex = match signature { .Ok(v) => v, .Err(_) => "" }
+    assert sig_hex.len() == 128
+    assert verify_op_signature(op, pub_hex, sig_hex)
+    let tampered = op.clone()
+    tampered.value = "forged"
+    assert !verify_op_signature(tampered, pub_hex, sig_hex)
+    let other_pub = match signing_public_key(other_seed) { .Ok(v) => v, .Err(_) => "" }
+    assert !verify_op_signature(op, other_pub, sig_hex)
+    assert !verify_op_signature(op, "zz", sig_hex)
+    assert !verify_op_signature(op, pub_hex, "00")
+    // Signed batch: trusted signer applies and acks; everyone else
+    // is rejected with no state change.
+    let signed = encode_signed_batch(a.make_batch(), seed)
+    assert signed is .Ok(_)
+    let signed_text = match signed { .Ok(v) => v, .Err(_) => "" }
+    let b = Replica.new("node-b")
+    assert b.declare_members(["node-a", "node-b"]) is .Ok(_)
+    assert b.apply_signed_batch(signed_text, Vec.new<TrustedKey>()) is .Err(_)
+    assert b.log_len() == 0
+    let wrong_trust = Vec.new<TrustedKey>()
+    wrong_trust.push(TrustedKey { node: "node-a", public_key: other_pub.clone() })
+    assert b.apply_signed_batch(signed_text, wrong_trust) is .Err(_)
+    assert b.log_len() == 0
+    let forged_text = signed_text.replace("signed", "forged")
+    let trust = Vec.new<TrustedKey>()
+    trust.push(TrustedKey { node: "node-a", public_key: pub_hex.clone() })
+    assert b.apply_signed_batch(forged_text, trust) is .Err(_)
+    assert b.log_len() == 0
+    let applied = b.apply_signed_batch(signed_text, trust)
+    assert applied is .Ok(_)
+    assert (b.get("title") ?? "") == "signed"
+    // The verified header clock was recorded as node-a's ack.
+    assert b.acks().len() == 1
+    assert b.acks()[0].node == "node-a"
+    assert b.stable_frontier().get("node-a") == 1
+    // Unsigned batch header clocks are never acks and never move
+    // the frontier (empty batch claiming a far-ahead clock).
+    let c = Replica.new("node-c")
+    assert c.declare_members(["node-a", "node-c"]) is .Ok(_)
+    let claiming = Batch { from: "node-a", clock: "node-a=999999", ops: Vec.new<Op>() }
+    let stats = c.apply_batch(claiming)
+    assert stats.applied == 0
+    assert c.frontier("node-a") == 0
+    assert c.acks().len() == 0
+    assert c.stable_frontier().encode() == ""
+}
+
+test "signed state export verifies authorship" {
+    let seed = test_seed(7)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "v")
+    let signed = a.export_state_signed(seed)
+    assert signed is .Ok(_)
+    let text = match signed { .Ok(v) => v, .Err(_) => "" }
+    let restored = Replica.import_state_signed(text, pub_hex)
+    assert restored is .Ok(_)
+    let other_pub = match signing_public_key(test_seed(77)) { .Ok(v) => v, .Err(_) => "" }
+    assert Replica.import_state_signed(text, other_pub) is .Err(_)
+    assert Replica.import_state_signed(text.replace("node-a", "node-x"), pub_hex) is .Err(_)
+}
+
+test "epoch rotation forks a restored clone safely" {
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "original")
+    let restored = Replica.import_state(a.export_state())
+    assert restored is .Ok(_)
+    let clone = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    // Without rotation the clone would mint node-a:2, colliding
+    // with the original's next write. Rotate first.
+    let rotated = clone.rotate_epoch()
+    assert rotated is .Ok(_)
+    assert (match rotated { .Ok(v) => v, .Err(_) => "" }) == "node-a-e2"
+    assert clone.epoch() == 2
+    assert clone.effective_id() == "node-a-e2"
+    let clone_op = clone.put("clone-key", "from-clone")
+    assert clone_op.id == "node-a-e2:1"
+    let original_op = a.put("orig-key", "from-original")
+    assert original_op.id == "node-a:2"
+    let stats = exchange(mut a, mut clone)
+    assert stats.rejected == 0
+    assert (a.get("clone-key") ?? "") == "from-clone"
+    assert (clone.get("orig-key") ?? "") == "from-original"
+    assert (a.get("k") ?? "") == "original"
+    // Epoch persists through export/import.
+    let again = Replica.import_state(clone.export_state())
+    assert again is .Ok(_)
+    let back = match again { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.epoch() == 2
+    assert back.effective_id() == "node-a-e2"
+    let next = back.put("after", "restore")
+    assert next.id == "node-a-e2:2"
+    // Invalid node ids cannot rotate.
+    let inert = Replica.new("a:b")
+    assert inert.rotate_epoch() is .Err(_)
+}
+
+test "oversized batches are rejected whole" {
+    let a = Replica.new("node-a")
+    let op = a.put("k", "v")
+    let ops = Vec.new<Op>()
+    let i: u64 = 0
+    loop {
+        if i > max_batch_ops() { break }
+        ops.push(op.clone())
+        i = i + 1
+    }
+    let big = Batch { from: "node-a", clock: "node-a=1", ops: ops }
+    let b = Replica.new("node-b")
+    let stats = b.apply_batch(big)
+    assert stats.rejected == max_batch_ops() + 1
+    assert stats.applied == 0
+    assert b.log_len() == 0
+    assert decode_batch(encode_batch(big)) is .Err(_)
+    assert encode_signed_batch(big, test_seed(3)) is .Err(_)
+}
+
+test "scale: twenty thousand operations sync in chunks" {
+    let a = Replica.new("node-a")
+    let i: u64 = 0
+    loop {
+        if i >= 20000 { break }
+        let _ = a.put("key-${i}", "value-${i}")
+        i = i + 1
+    }
+    assert a.log_len() == 20000
+    let b = Replica.new("node-b")
+    let applied: u64 = 0
+    for batch in a.make_delta_batches(b.clock()) {
+        assert batch.ops.len() <= max_batch_ops()
+        let stats = b.apply_batch(batch)
+        applied = applied + stats.applied
+        assert stats.rejected == 0
+    }
+    assert applied == 20000
+    assert b.keys().len() == 20000
+    assert (b.get("key-19999") ?? "") == "value-19999"
+    assert b.frontier("node-a") == 20000
+    let ranges = b.seen_ranges()
+    assert ranges.len() == 1
+    assert ranges[0].lo == 1 && ranges[0].hi == 20000
+    assert a.ops_since_ranges(b.seen_ranges()).len() == 0
+    assert b.entries_sorted().len() == 20000
+    // Hot key: sequential writes stay conflict-free and linear.
+    let hot_a = Replica.new("node-a")
+    let j: u64 = 0
+    loop {
+        if j >= 5000 { break }
+        let _ = hot_a.put("hot", "v${j}")
+        j = j + 1
+    }
+    let hot_b = Replica.new("node-b")
+    for batch in hot_a.make_delta_batches(hot_b.clock()) {
+        let _ = hot_b.apply_batch(batch)
+    }
+    assert (hot_b.get("hot") ?? "") == "v4999"
+    assert hot_b.conflict_count() == 0
+    assert hot_b.log_len() == 5000
+}
+
+// ---------- differential review: fork/ack/frontier/race/replay/epoch/GC ----------
+
+test "fork equivocation is recorded and exchange detects it" {
+    let a = Replica.new("node-a")
+    let op_a = a.put("k", "from-a")
+    let fork = op_a.clone()
+    fork.value = "forked"
+    let p = Replica.new("node-p")
+    let q = Replica.new("node-q")
+    assert p.apply(op_a) is .Applied
+    assert q.apply(fork) is .Applied
+    // Seen ranges claim both hold node-a:1, so no delta moves; the
+    // fork must still be detected, counted, and evidenced both ways.
+    let stats = exchange(mut p, mut q)
+    assert stats.rejected >= 1
+    assert p.fork_count() == 1
+    assert q.fork_count() == 1
+    assert p.forks()[0].op_id == "node-a:1"
+    assert p.forks()[0].held_digest != p.forks()[0].rejected_digest
+    assert (p.op_digest_of("node-a:1") ?? "") == p.forks()[0].held_digest
+    assert (p.get("k") ?? "") == "from-a"
+    assert (q.get("k") ?? "") == "forked"
+    // Direct fork redelivery is rejected and deduplicates evidence.
+    assert p.apply(fork) is .Rejected
+    assert p.fork_count() == 1
+    // A rejected own operation is not acked out of the outbox.
+    let sender = Replica.new("node-a")
+    let claimed = crafted("node-a", 1048576, 1048576, "x", "claimed", "node-a=1048576")
+    assert sender.apply(claimed) is .Applied
+    let own = sender.put("k", "mine")
+    assert own.id == "node-a:1048577"
+    let own2 = sender.put("k2", "mine2")
+    assert own2.id == "node-a:1048578"
+    assert sender.pending_count() == 2
+    let peer = Replica.new("node-b")
+    let genuine = crafted("node-a", 1, 1, "x", "genuine", "node-a=1")
+    assert peer.apply(genuine) is .Applied
+    // The peer rejects the own operation (seq gap past its
+    // frontier), so exchange must not ack it out of the outbox.
+    let round = exchange(mut sender, mut peer)
+    assert round.rejected >= 1
+    assert sender.pending_count() == 1
+    assert sender.pending_ops()[0].id == "node-a:1048578"
+}
+
+test "ack forgery cannot prune gc summary or inflate self stability" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let seed_op = a.put("seed", "s")
+    assert b.apply(seed_op) is .Applied
+    let old_put = b.put("k", "zombie")
+    let _ = a.put("x", "1")
+    let _ = a.delete("k")
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    // Forged/understated ack: claims the delete (node-a=3) was seen
+    // while hiding b's own concurrent put behind an absent counter.
+    let forged_ack = VectorClock.new()
+    forged_ack.set_max("node-a", 3)
+    assert a.record_ack("node-b", forged_ack) is .Ok(_)
+    assert a.compact_stable() is .Ok(1)
+    // Summary retained: acks alone never prune it.
+    assert a.gc_stamp_count() == 1
+    assert a.apply(old_put) is .ConflictLost
+    assert a.get("k") is .None
+    // Self-ack is refused and stability never exceeds local holdings.
+    let huge = VectorClock.new()
+    huge.set_max("node-a", 999)
+    assert a.record_ack("node-a", huge) is .Err(_)
+    assert a.stable_frontier().get("node-a") <= a.frontier("node-a")
+}
+
+test "frontier gap clock duplicates and noncanonical encodings" {
+    // Hand-built duplicate entries join by maximum everywhere.
+    let c = VectorClock.new()
+    c.entries.push(ClockEntry { node: "node-a", count: 1 })
+    c.entries.push(ClockEntry { node: "node-a", count: 100 })
+    assert c.get("node-a") == 100
+    assert c.encode() == "node-a=100"
+    assert VectorClock.decode(c.encode()) is .Ok(_)
+    let other = VectorClock.new()
+    other.set_max("node-a", 50)
+    assert c.compare(other) is .After
+    // Noncanonical clock strings are rejected, so the same semantic
+    // operation can never arrive as a fork under a second encoding.
+    let r = Replica.new("node-r")
+    let reordered = crafted("node-a", 1, 2, "k", "v", "node-b=1,node-a=1")
+    assert validate_op(reordered) is .Err(_)
+    assert r.apply(reordered) is .Rejected
+    let padded = crafted("node-a", 1, 2, "k", "v", "node-a=01,node-b=1")
+    assert validate_op(padded) is .Err(_)
+    let canonical = crafted("node-a", 1, 2, "k", "v", "node-a=1,node-b=1")
+    assert r.apply(canonical) is .Applied
+    assert r.apply(canonical) is .Duplicate
+    assert r.fork_count() == 0
+    // Adjacent split peer ranges cover pruned ranges; overlapping
+    // crafted ranges still yield the exact delta.
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "v1")
+    let _ = a.put("k", "v2")
+    let _ = a.put("k", "v3")
+    let _ = a.put("other", "x")
+    let b = Replica.new("node-b")
+    let _ = exchange(mut a, mut b)
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    let _ = a.prune_log_stable()
+    assert a.pruned_count() >= 2
+    let split = Vec.new<SeenRange>()
+    split.push(SeenRange { node: "node-a", lo: 1, hi: 1 })
+    split.push(SeenRange { node: "node-a", lo: 2, hi: 4 })
+    assert a.can_serve_delta(split)
+    let overlapping = Vec.new<SeenRange>()
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        overlapping.push(SeenRange { node: "node-a", lo: 1, hi: 4 })
+        i = i + 1
+    }
+    assert a.ops_since_ranges(overlapping).len() == 0
+    assert a.can_serve_delta(overlapping)
+}
+
+test "conflict resolution race cannot clobber newer writes" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "a-val")
+    let _ = b.put("k", "b-val")
+    let _ = exchange(mut a, mut b)
+    assert a.open_conflict_count() == 1
+    let cid = a.open_conflicts()[0].id.clone()
+    assert a.resolve_conflict(cid, .Some("resolved")) is .Ok(_)
+    let _ = a.put("k", "newer")
+    // Stale second resolution is an error, not a clobber.
+    assert a.resolve_conflict(cid, .Some("stale-clobber")) is .Err(_)
+    assert (a.get("k") ?? "") == "newer"
+    // Concurrent resolutions on two replicas converge and surface
+    // as a fresh open conflict between the resolutions.
+    let c = Replica.new("node-c")
+    let d = Replica.new("node-d")
+    let _ = c.put("k", "c-val")
+    let _ = d.put("k", "d-val")
+    let _ = exchange(mut c, mut d)
+    let cid2 = c.open_conflicts()[0].id.clone()
+    assert c.resolve_conflict(cid2, .Some("c-resolution")) is .Ok(_)
+    assert d.resolve_conflict(cid2, .Some("d-resolution")) is .Ok(_)
+    let _ = exchange(mut c, mut d)
+    assert (c.get("k") ?? "") == (d.get("k") ?? "")
+    assert c.open_conflict_count() == 1
+    assert d.open_conflict_count() == 1
+}
+
+test "signed batch replay and foreign authorship are rejected" {
+    let seed = test_seed(1)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let trust = Vec.new<TrustedKey>()
+    trust.push(TrustedKey { node: "node-a", public_key: pub_hex.clone() })
+    // A signer cannot sign operations authored by another node.
+    let forged = crafted("node-b", 1, 50, "k", "impersonated", "node-b=1")
+    let foreign_ops = Vec.new<Op>()
+    foreign_ops.push(forged.clone())
+    let foreign = Batch { from: "node-a", clock: "node-a=1,node-b=1", ops: foreign_ops }
+    assert encode_signed_batch(foreign, seed) is .Err(_)
+    // Even hand-enveloped with a valid signature, decode rejects it.
+    let batch_json = encode_batch(foreign)
+    let signature = match sign_text(seed, "bloodstack-sync/signed-batch/v1", batch_json) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    let envelope = "{\"v\":1,\"signer\":\"node-a\",\"public_key\":\"${pub_hex}\",\"signature\":\"${signature}\",\"batch\":${std.json.encode<str>(batch_json)}}"
+    assert decode_signed_batch(envelope, trust) is .Err(_)
+    let victim = Replica.new("node-b")
+    assert victim.apply_signed_batch(envelope, trust) is .Err(_)
+    assert victim.log_len() == 0
+    // Duplicate trusted entries for one signer are ambiguous: reject.
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "signed")
+    let signed_text = match encode_signed_batch(a.make_batch(), seed) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    let dup_trust = Vec.new<TrustedKey>()
+    dup_trust.push(TrustedKey { node: "node-a", public_key: pub_hex.clone() })
+    dup_trust.push(TrustedKey { node: "node-a", public_key: pub_hex.clone() })
+    assert decode_signed_batch(signed_text, dup_trust) is .Err(_)
+    // Replay is idempotent and cannot resurrect after a newer delete.
+    let b = Replica.new("node-b")
+    assert b.declare_members(["node-a", "node-b"]) is .Ok(_)
+    assert b.apply_signed_batch(signed_text, trust) is .Ok(_)
+    assert (b.get("k") ?? "") == "signed"
+    let _ = b.delete("k")
+    let replay = b.apply_signed_batch(signed_text, trust)
+    assert replay is .Ok(_)
+    assert (match replay { .Ok(v) => v.duplicates, .Err(_) => 0 }) == 1
+    assert b.get("k") is .None
+    // Per-operation signatures bind to the author's trusted key.
+    let op = a.put("k2", "mine")
+    let op_sig = match sign_op(op, seed) { .Ok(v) => v, .Err(_) => "" }
+    assert verify_op_signature_for(op, trust, op_sig)
+    let wrong_node_trust = Vec.new<TrustedKey>()
+    wrong_node_trust.push(TrustedKey { node: "node-b", public_key: pub_hex.clone() })
+    assert !verify_op_signature_for(op, wrong_node_trust, op_sig)
+    assert !verify_op_signature_for(forged, trust, op_sig)
+}
+
+test "epoch clone collision ids are reserved and rotation skips known" {
+    assert is_reserved_epoch_id("node-a-e2")
+    assert is_reserved_epoch_id("a-e10")
+    assert !is_reserved_epoch_id("node-a")
+    assert !is_reserved_epoch_id("node-e")
+    assert !is_reserved_epoch_id("e2")
+    assert Replica.try_new("node-a-e2") is .Err(_)
+    let genuine = Replica.new("node-a-e2")
+    assert genuine.try_put("k", "genuine") is .Err(_)
+    assert genuine.put("k", "genuine").seq == 0
+    // Rotation skips an incarnation id already present in history
+    // instead of minting colliding seq numbers under it.
+    let d = Replica.new("node-a")
+    let _ = d.put("x", "1")
+    let prior_clone = crafted("node-a-e2", 5, 5, "y", "v", "node-a-e2=5")
+    assert d.apply(prior_clone) is .Applied
+    let rotated = d.rotate_epoch()
+    assert rotated is .Ok(_)
+    assert (match rotated { .Ok(v) => v, .Err(_) => "" }) == "node-a-e3"
+    let own = d.try_put("z", "v")
+    assert own is .Ok(_)
+    assert (match own { .Ok(v) => v.id, .Err(_) => "" }) == "node-a-e3:1"
+}
+
+test "gc summary proof ahead of frontier gap does not prune" {
+    let a = Replica.new("node-a")
+    let _ = a.put("seed", "s")
+    let _ = a.put("x", "1")
+    let _ = a.delete("k")
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let ack = VectorClock.new()
+    ack.set_max("node-a", 3)
+    assert a.record_ack("node-b", ack) is .Ok(_)
+    assert a.compact_stable() is .Ok(1)
+    assert a.gc_stamp_count() == 1
+    // b's proof operation (written after seeing the delete) arrives
+    // ahead of a gap: b:1 and b:2 are still missing, so a hidden
+    // concurrent put could be among them. Summary stays.
+    let proof = crafted("node-b", 3, 10, "proof", "seen", "node-a=3,node-b=3")
+    assert a.apply(proof) is .Applied
+    assert a.frontier("node-b") == 0
+    assert a.compact_stable() is .Ok(0)
+    assert a.prune_gc_summaries() is .Ok(0)
+    assert a.gc_stamp_count() == 1
+    // The gap fills with the older concurrent put: Stale, and only
+    // then does the summary prune.
+    let zombie = crafted("node-b", 1, 2, "k", "zombie", "node-b=1")
+    assert a.apply(zombie) is .ConflictLost
+    let filler = crafted("node-b", 2, 3, "other", "v", "node-b=2")
+    assert a.apply(filler) is .Applied
+    assert a.frontier("node-b") == 3
+    assert a.compact_stable() is .Ok(0)
+    assert a.gc_stamp_count() == 1
+    assert a.prune_gc_summaries() is .Ok(1)
+    assert a.gc_stamp_count() == 0
+    assert a.get("k") is .None
+}
+
+test "pruned drift chain state exports and imports" {
+    let r = Replica.new("node-r")
+    let x = crafted("node-x", 1, 1048576, "k", "old", "node-x=1")
+    assert r.apply(x) is .Applied
+    let z = crafted("node-z", 1, 2097152, "k", "new", "node-x=1,node-z=1")
+    assert r.apply(z) is .Applied
+    assert r.declare_members(["node-r", "node-x", "node-z"]) is .Ok(_)
+    let ack = VectorClock.new()
+    ack.set_max("node-x", 1)
+    ack.set_max("node-z", 1)
+    assert r.record_ack("node-x", ack.clone_clock()) is .Ok(_)
+    assert r.record_ack("node-z", ack.clone_clock()) is .Ok(_)
+    assert r.prune_log_stable() is .Ok(1)
+    assert r.log_len() == 1
+    // Replay must not re-apply live drift bounds from empty: the
+    // retained winner is more than one drift bound ahead.
+    let restored = Replica.import_state(r.export_state())
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert (back.get("k") ?? "") == "new"
+    assert back.frontier("node-x") == 1
+    assert back.frontier("node-z") == 1
+    assert back.apply(x) is .Duplicate
+}
+
+// ---------- differential r3: fork persistence / clone / byzantine /
+// signed freshness / membership mid-sync / delta size / clock spoof ----------
+
+test "r3 fork evidence persists across export import" {
+    let a = Replica.new("node-a")
+    let op = a.put("k", "v1")
+    let fork = op.clone()
+    fork.value = "forked"
+    let p = Replica.new("node-p")
+    assert p.apply(op) is .Applied
+    assert p.apply(fork) is .Rejected
+    assert p.fork_count() == 1
+    let restored = Replica.import_state(p.export_state())
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.fork_count() == 1
+    assert back.forks()[0].op_id == "node-a:1"
+    assert back.forks()[0].held_digest == p.forks()[0].held_digest
+    assert back.forks()[0].rejected_digest == p.forks()[0].rejected_digest
+    assert (back.op_digest_of("node-a:1") ?? "") == back.forks()[0].held_digest
+    // Redelivery after restart is still rejected and deduplicated.
+    assert back.apply(fork) is .Rejected
+    assert back.fork_count() == 1
+    assert (back.get("k") ?? "") == "v1"
+}
+
+test "r3 clone rotate same snapshot with entropy does not collide" {
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "v")
+    let snap = a.export_state()
+    let c1 = match Replica.import_state(snap) { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    let c2 = match Replica.import_state(snap) { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert c1.rotate_epoch_with_entropy([1u8, 2, 3]) is .Err(_)
+    let flat = Vec.new<u8>()
+    let fi: u64 = 0
+    loop {
+        if fi >= 32 { break }
+        flat.push(7u8)
+        fi = fi + 1
+    }
+    assert c1.rotate_epoch_with_entropy(flat) is .Err(_)
+    let id1 = c1.rotate_epoch_with_entropy(test_seed(1))
+    let id2 = c2.rotate_epoch_with_entropy(test_seed(101))
+    assert id1 is .Ok(_)
+    assert id2 is .Ok(_)
+    assert c1.effective_id() != c2.effective_id()
+    assert is_reserved_epoch_id(c1.effective_id())
+    assert Replica.try_new(c1.effective_id()) is .Err(_)
+    let o1 = c1.put("k1", "clone1")
+    let o2 = c2.put("k2", "clone2")
+    assert o1.id != o2.id
+    let stats = exchange(mut c1, mut c2)
+    assert stats.rejected == 0
+    assert (c1.get("k2") ?? "") == "clone2"
+    assert (c2.get("k1") ?? "") == "clone1"
+    // Incarnation persists; seq continues under it after restore.
+    let back = match Replica.import_state(c1.export_state()) { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.effective_id() == c1.effective_id()
+    assert back.epoch() == 2
+    let next = back.put("k3", "after")
+    assert next.node == c1.effective_id()
+    assert next.seq == 2
+    // Same entropy is the same incarnation by construction.
+    let c3 = match Replica.import_state(snap) { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert c3.rotate_epoch_with_entropy(test_seed(1)) is .Ok(_)
+    assert c3.effective_id() == c1.effective_id()
+}
+
+test "r3 byzantine stale stamp cannot resurrect after compact stable" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "v")
+    let _ = a.put("x", "1")
+    let _ = a.delete("k")
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    assert a.compact_stable() is .Ok(1)
+    let _ = b.put("proof", "seen")
+    let _ = exchange(mut a, mut b)
+    // Proof received, but compact_stable retains the summary.
+    assert a.compact_stable() is .Ok(0)
+    assert a.gc_stamp_count() == 1
+    // Outsider zombie: fresh id, stale stamp.
+    let zombie = crafted("node-z", 1, 1, "k", "zombie", "node-z=1")
+    assert a.apply(zombie) is .ConflictLost
+    assert a.get("k") is .None
+    // Byzantine member zombie: next seq, lamport=seq, clock does
+    // not dominate the delete.
+    let bz = crafted("node-b", 2, 2, "k", "zombie2", "node-b=2")
+    assert a.apply(bz) is .ConflictLost
+    assert a.get("k") is .None
+    // The explicit opt-in prune is the documented danger zone:
+    // only under honest closed membership. After it, the same
+    // stale stamp would resurrect -- that is why it is opt-in.
+    assert a.prune_gc_summaries() is .Ok(1)
+    assert a.gc_stamp_count() == 0
+    let zombie2 = crafted("node-y", 1, 1, "k", "zombie3", "node-y=1")
+    assert a.apply(zombie2) is .Applied
+    assert (a.get("k") ?? "") == "zombie3"
+}
+
+test "r3 signed state rollback and wrong node are rejected when fresh" {
+    let seed = test_seed(7)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "old")
+    let old_signed = match a.export_state_signed(seed) { .Ok(v) => v, .Err(_) => "" }
+    let _ = a.delete("k")
+    let _ = a.put("k2", "new")
+    let new_signed = match a.export_state_signed(seed) { .Ok(v) => v, .Err(_) => "" }
+    // Rollback: valid signature, stale frontier.
+    assert Replica.import_state_signed_fresh(old_signed, pub_hex, "node-a", a.clock()) is .Err(_)
+    // Current state dominates the known frontier (equal is fresh).
+    let fresh = Replica.import_state_signed_fresh(new_signed, pub_hex, "node-a", a.clock())
+    assert fresh is .Ok(_)
+    let back = match fresh { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.get("k") is .None
+    assert (back.get("k2") ?? "") == "new"
+    // Wrong expected node, even with a valid signature.
+    assert Replica.import_state_signed_fresh(new_signed, pub_hex, "node-x", VectorClock.new()) is .Err(_)
+    let x = Replica.new("node-x")
+    let _ = x.put("k", "x")
+    let x_signed = match x.export_state_signed(seed) { .Ok(v) => v, .Err(_) => "" }
+    assert Replica.import_state_signed_fresh(x_signed, pub_hex, "node-a", VectorClock.new()) is .Err(_)
+}
+
+test "r3 membership change mid sync cannot smuggle acks or hide gaps" {
+    // Ack before membership is declared is refused, and declaring
+    // the node later does not resurrect it as GC-trusted.
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "v1")
+    let _ = a.put("k", "v2")
+    let _ = a.put("k", "v3")
+    let _ = a.put("other", "x")
+    let inflated = VectorClock.new()
+    inflated.set_max("node-a", 999)
+    assert a.record_ack("node-b", inflated) is .Err(_)
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    assert a.acks().len() == 0
+    assert a.stable_frontier().encode() == ""
+    // Adding a member mid-sync blocks stability until it acks.
+    let _ = exchange(mut a, mut b)
+    assert a.stable_frontier().get("node-a") == 4
+    assert a.declare_members(["node-a", "node-b", "node-c"]) is .Ok(_)
+    assert a.stable_frontier().get("node-a") == 0
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    // Remove b, prune, re-add b: a fresh b cannot be served the
+    // pruned operations and exchange must say so (rejected > 0),
+    // never silently report convergence.
+    assert a.declare_members(["node-a"]) is .Ok(_)
+    let pruned = a.prune_log_stable()
+    assert (match pruned { .Ok(v) => v, .Err(_) => 0 }) >= 2
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    assert a.acks().len() == 0
+    let fresh_b = Replica.new("node-b")
+    assert !a.can_serve_delta(fresh_b.seen_ranges())
+    let stats = exchange(mut a, mut fresh_b)
+    assert stats.rejected >= 2
+    assert fresh_b.frontier("node-a") == 0
+    // Signed batch from a removed member applies operations but
+    // records no ack.
+    let seed = test_seed(3)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let sender = Replica.new("node-a")
+    let _ = sender.put("s", "signed")
+    let signed_text = match encode_signed_batch(sender.make_batch(), seed) { .Ok(v) => v, .Err(_) => "" }
+    let trust = Vec.new<TrustedKey>()
+    trust.push(TrustedKey { node: "node-a", public_key: pub_hex })
+    let receiver = Replica.new("node-b")
+    assert receiver.declare_members(["node-a", "node-b"]) is .Ok(_)
+    assert receiver.declare_members(["node-b"]) is .Ok(_)
+    assert receiver.apply_signed_batch(signed_text, trust) is .Ok(_)
+    assert (receiver.get("s") ?? "") == "signed"
+    assert receiver.acks().len() == 0
+}
+
+test "r3 delta size amplification is byte bounded" {
+    let a = Replica.new("node-a")
+    let big = "x"
+    let d: u64 = 0
+    loop {
+        if d >= 20 { break }
+        big = "${big}${big}"
+        d = d + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        let _ = a.put("k${i}", big)
+        i = i + 1
+    }
+    // Chunked deltas respect the byte bound and decode cleanly;
+    // count-only chunking put all 20 MiB in one batch.
+    let batches = a.make_delta_batches(VectorClock.new())
+    assert batches.len() > 1
+    let total_ops: u64 = 0
+    for batch in batches {
+        assert batch.ops.len() <= max_batch_ops()
+        assert encode_batch(batch).len() <= max_batch_bytes() + 4096
+        assert decode_batch(encode_batch(batch)) is .Ok(_)
+        total_ops = total_ops + batch.ops.len()
+    }
+    assert total_ops == 20
+    // A hand-built oversized-bytes batch is rejected whole.
+    let fat = Batch { from: "node-a", clock: a.clock().encode(), ops: a.log_ops() }
+    let victim = Replica.new("node-b")
+    let fat_stats = victim.apply_batch(fat)
+    assert fat_stats.rejected == 20
+    assert victim.log_len() == 0
+    assert encode_signed_batch(fat, test_seed(3)) is .Err(_)
+    // Crafted peer ranges past the bound are refused, not merged.
+    let ranges = Vec.new<SeenRange>()
+    let j: u64 = 0
+    loop {
+        if j > max_seen_ranges() { break }
+        ranges.push(SeenRange { node: "node-a", lo: 1, hi: 1 })
+        j = j + 1
+    }
+    assert a.ops_since_ranges(ranges).len() == 0
+    assert !a.can_serve_delta(ranges)
+    // Hand-built peer clock past the entry bound is refused.
+    let clock = VectorClock.new()
+    let c: u64 = 0
+    loop {
+        if c > max_clock_entries() { break }
+        clock.entries.push(ClockEntry { node: "n${c}", count: 1 })
+        c = c + 1
+    }
+    assert a.ops_since(clock).len() == 0
+}
+
+test "r3 clock actor spoof cannot fake causal dominance" {
+    let p = Replica.new("node-p")
+    let s1 = crafted("node-a", 1, 10, "k", "va", "node-a=1")
+    let s2 = crafted("node-b", 1, 10, "k", "vb", "node-b=1")
+    assert p.apply(s1) is .Applied
+    let _ = p.apply(s2)
+    assert p.open_conflict_count() == 1
+    let cid = p.open_conflicts()[0].id.clone()
+    // Spoof: lamport 3 claiming to have observed both lamport-10
+    // sides. Rejected; conflict stays open and resolvable.
+    let spoof = crafted("node-c", 1, 3, "k", "spoof", "node-a=1,node-b=1,node-c=1")
+    assert p.apply(spoof) is .Rejected
+    assert p.open_conflict_count() == 1
+    assert p.resolve_conflict(cid, .Some("mine")) is .Ok(_)
+    assert (p.get("k") ?? "") == "mine"
+    assert p.open_conflict_count() == 0
+    // Spoof claiming a held operation at equal lamport, other key.
+    let q = Replica.new("node-q")
+    let held = crafted("node-a", 1, 5, "k", "va", "node-a=1")
+    assert q.apply(held) is .Applied
+    let spoof2 = crafted("node-c", 1, 5, "k", "spoof", "node-a=1,node-c=1")
+    assert q.apply(spoof2) is .Rejected
+    assert (q.get("k") ?? "") == "va"
+    // Honest observer (lamport past the observed stamp) applies.
+    let honest = crafted("node-c", 1, 6, "k", "after", "node-a=1,node-c=1")
+    assert q.apply(honest) is .Applied
+    assert (q.get("k") ?? "") == "after"
+    assert q.open_conflict_count() == 0
+}
+
+// ---------- differential r2: skew, atomicity, caps, downgrade ----------
+
+test "r2 batch lamport ratchet cannot poison local clock in one delivery" {
+    let b = Replica.new("node-b")
+    let ops = Vec.new<Op>()
+    let i: u64 = 1
+    loop {
+        if i > 20 { break }
+        ops.push(crafted("node-a", i, i * max_lamport_drift(), "k${i}", "v", "node-a=${i}"))
+        i = i + 1
+    }
+    let stats = b.apply_batch(Batch { from: "node-a", clock: "node-a=20", ops: ops })
+    assert stats.applied == 1
+    assert stats.rejected == 19
+    assert b.lamport_now() == max_lamport_drift()
+    assert b.log_len() == 1
+}
+
+test "r2 compacted tombstone concurrent loser is a conflict not silent stale" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "v")
+    let _ = a.delete("k")
+    let _ = a.put("z", "1")
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    assert a.compact_stable() is .Ok(1)
+    assert a.prune_log_stable() is .Ok(_)
+    assert a.apply(crafted("node-c", 1, 1, "k", "zombie", "node-c=1")) is .ConflictLost
+    assert a.open_conflict_count() == 1
+    assert a.get("k") is .None
+}
+
+test "r2 concurrent hot key conflict history is capped" {
+    let b = Replica.new("node-z")
+    let i: u64 = 0
+    loop {
+        if i >= 400 { break }
+        let node = "n${i}"
+        let _ = b.apply(crafted(node, 1, 1, "hot", "v${i}", "${node}=1"))
+        i = i + 1
+    }
+    // 400 concurrent writers would be 79800 pairs uncapped.
+    assert b.conflict_count() == max_conflicts()
+    assert b.conflict_log_full()
+    assert b.conflicts_dropped() > 0
+    assert b.log_len() == 400
+    assert (b.get("hot") ?? "") == "v99"
+}
+
+test "r2 phantom gc stamp state is rejected on import" {
+    let payload = "{\"v\":3,\"node\":\"node-a\",\"epoch\":1,\"incarnation\":\"\",\"seq\":0,\"lamport\":0,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[],\"members\":[],\"acks\":[],\"gc_stamps\":[{\"key\":\"k\",\"lamport\":100,\"node\":\"node-b\",\"seq\":1,\"clock\":\"node-b=1\"}],\"pruned_ranges\":[],\"pruned\":[],\"forks\":[]}"
+    let doc = "{\"v\":2,\"checksum\":\"${sha256_hex(payload)}\",\"state\":${std.json.encode<str>(payload)}}"
+    assert Replica.import_state(doc) is .Err(_)
+    assert Replica.import_state_strict(doc) is .Err(_)
+}
+
+test "r2 strict import rejects v1 downgrade while legacy import migrates" {
+    let v1 = "{\"v\":1,\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"clock\":\"node-a=1\",\"online\":true,\"ops\":[{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}],\"outbox_ids\":[],\"conflicts\":[]}"
+    assert Replica.import_state_strict(v1) is .Err(_)
+    assert Replica.import_state(v1) is .Ok(_)
+    provide { std.sys.MemFs } {
+        std.sys.write_text("s.json", v1)?
+        let outcome = try {
+            let r = Replica.load("s.json")?
+            r.get("k") ?? "none"
+        } catch { _ => "failed" }
+        assert outcome == "failed"
+    }
+}
+
+test "r2 delete versus put tie break is deterministic in both orders" {
+    let del = crafted("node-a", 1, 5, "k", "", "node-a=1")
+    del.kind = .Delete
+    let put = crafted("node-b", 1, 5, "k", "v", "node-b=1")
+    let r1 = Replica.new("node-r")
+    let _ = r1.apply(del.clone())
+    let _ = r1.apply(put.clone())
+    let r2 = Replica.new("node-r")
+    let _ = r2.apply(put.clone())
+    let _ = r2.apply(del.clone())
+    assert (r1.get("k") ?? "") == "v"
+    assert (r2.get("k") ?? "") == "v"
+    assert r1.open_conflicts()[0].id == r2.open_conflicts()[0].id
+    assert r1.open_conflicts()[0].winner_op_id == "node-b:1"
+    assert r2.open_conflicts()[0].winner_op_id == "node-b:1"
+}
+
+test "r2 atomic batch rolls back on any rejection" {
+    let a = Replica.new("node-a")
+    let op1 = a.put("k1", "v1")
+    let op2 = a.put("k2", "v2")
+    let b = Replica.new("node-b")
+    let invalid = crafted("node-a", 3, 3, "k3", "v3", "node-a=3,node-b=999999")
+    let mixed = Batch { from: "node-a", clock: "node-a=2", ops: [op1.clone(), invalid, op2.clone()] }
+    let stats = b.apply_batch_atomic(mixed)
+    assert stats.rejected == 1
+    assert b.log_len() == 0
+    assert b.get("k1") is .None
+    assert b.lamport_now() == 0
+    let clean = Batch { from: "node-a", clock: "node-a=2", ops: [op1.clone(), op2.clone()] }
+    let applied = b.apply_batch_atomic(clean)
+    assert applied.applied == 2
+    assert applied.rejected == 0
+    assert (b.get("k2") ?? "") == "v2"
+    let fork = op1.clone()
+    fork.value = "forked"
+    let forked = Batch { from: "node-a", clock: "node-a=2", ops: [fork] }
+    assert b.apply_batch_atomic(forked).rejected == 1
+    assert b.fork_count() == 1
+    assert (b.get("k1") ?? "") == "v1"
+}
+
+test "r2 load recovery rotates epoch instead of reusing seq" {
+    provide { std.sys.MemFs } {
+        let a = Replica.new("node-a")
+        let _ = a.put("k", "first")
+        a.save("s.json")?
+        let second = a.put("k", "second")
+        a.save("s.json")?
+        std.sys.write_text("s.json", "garbage")?
+        let loaded = Replica.load("s.json")?
+        assert loaded.effective_id() == "node-a-e2"
+        let next = loaded.put("k", "different")
+        assert next.id != second.id
+        assert next.id == "node-a-e2:1"
+        let recovered = Replica.load_with_recovery("s.json")?
+        assert recovered.1
+        assert recovered.0.effective_id() == "node-a"
+    }
+}
+
+test "r2 save keeps good backup when main is corrupt" {
+    provide { std.sys.MemFs } {
+        let a = Replica.new("node-a")
+        let _ = a.put("k", "first")
+        a.save("s.json")?
+        let _ = a.put("k", "second")
+        a.save("s.json")?
+        std.sys.write_text("s.json", "garbage")?
+        let recovered = Replica.load_with_recovery("s.json")?
+        assert recovered.1
+        recovered.0.save("s.json")?
+        std.sys.write_text("s.json", "garbage again")?
+        let again = Replica.load_with_recovery("s.json")?
+        assert again.1
+        assert (again.0.get("k") ?? "") == "first"
+    }
+}
+
+test "r2 oversized clock text and ack flood are bounded" {
+    let huge_clock = "node-a=1"
+    let i: u64 = 0
+    loop {
+        if i >= 17 { break }
+        huge_clock = "${huge_clock}${huge_clock}"
+        i = i + 1
+    }
+    assert huge_clock.len() > max_clock_bytes()
+    assert VectorClock.decode(huge_clock) is .Err(_)
+    // Acks are membership-bound: an ack flood from undeclared
+    // peers records nothing.
+    let r = Replica.new("node-a")
+    let clock = VectorClock.new()
+    let _ = clock.tick("node-a")
+    assert r.record_ack("peer-1", clock) is .Err(_)
+    assert r.acks().len() == 0
+}
+
+// ---------- differential r4: fresh-seen rollback / conflict lamport
+// brick / rotate member collision / rebuild spoof / distinct authors
+// / encoded byte bound / signed ack GC proof ----------
+
+test "r4 signed fresh seen rejects gap rollback and incarnation swap" {
+    let seed = test_seed(7)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "old")
+    let old_signed = match a.export_state_signed(seed) { .Ok(v) => v, .Err(_) => "" }
+    let b = Replica.new("node-b")
+    let _ = b.put("other", "x")
+    let del = b.delete("k")
+    // Delete held ahead of a frontier gap: frontier cannot see it.
+    assert a.apply(del) is .ConflictWon
+    assert a.get("k") is .None
+    assert a.frontier("node-b") == 0
+    assert Replica.import_state_signed_fresh_seen(
+        old_signed, pub_hex, "node-a", a.effective_id(),
+        a.clock(), a.seen_ranges(), a.lamport_now()) is .Err(_)
+    // Current signed state covers the known holdings exactly.
+    let current_signed = match a.export_state_signed(seed) { .Ok(v) => v, .Err(_) => "" }
+    let fresh = Replica.import_state_signed_fresh_seen(
+        current_signed, pub_hex, "node-a", a.effective_id(),
+        a.clock(), a.seen_ranges(), a.lamport_now())
+    assert fresh is .Ok(_)
+    let back = match fresh { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.get("k") is .None
+    // Incarnation swap: same base node, wrong effective id.
+    assert Replica.import_state_signed_fresh_seen(
+        current_signed, pub_hex, "node-a", "node-a-e2",
+        a.clock(), a.seen_ranges(), a.lamport_now()) is .Err(_)
+    // Lamport regression claim is rejected too.
+    assert Replica.import_state_signed_fresh_seen(
+        current_signed, pub_hex, "node-a", a.effective_id(),
+        a.clock(), a.seen_ranges(), a.lamport_now() + 1) is .Err(_)
+}
+
+test "r4 conflict lamport cannot brick replica on import or resolve" {
+    // Legacy v1 conflict ahead of the state lamport is phantom
+    // history: importing it would let resolve_conflict exhaust
+    // the local clock. Rejected on import now.
+    let text = "{\"v\":1,\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"clock\":\"node-a=1\",\"online\":true,\"ops\":[{\"id\":\"node-a:1\",\"node\":\"node-a\",\"seq\":1,\"lamport\":1,\"kind\":\"put\",\"key\":\"k\",\"value\":\"v\",\"clock\":\"node-a=1\",\"wall_ms\":0}],\"outbox_ids\":[],\"conflicts\":[{\"key\":\"k\",\"existing_value\":\"v\",\"existing_deleted\":false,\"existing_node\":\"node-a\",\"incoming_value\":\"w\",\"incoming_deleted\":false,\"incoming_node\":\"node-b\",\"winner_node\":\"node-b\",\"lamport\":9223372036854775807}]}"
+    assert Replica.import_state(text) is .Err(_)
+    // A failed resolution is atomic: lamport and open set unchanged.
+    let p = Replica.new("node-p")
+    let s1 = crafted("node-a", 1, 10, "k", "va", "node-a=1")
+    let s2 = crafted("node-b", 1, 10, "k", "vb", "node-b=1")
+    assert p.apply(s1) is .Applied
+    let _ = p.apply(s2)
+    assert p.open_conflict_count() == 1
+    let cid = p.open_conflicts()[0].id.clone()
+    let before = p.lamport_now()
+    let big = "x"
+    let d: u64 = 0
+    loop {
+        if d >= 21 { break }
+        big = "${big}${big}"
+        d = d + 1
+    }
+    assert p.resolve_conflict(cid, .Some(big)) is .Err(_)
+    assert p.lamport_now() == before
+    assert p.open_conflict_count() == 1
+    assert p.resolve_conflict(cid, .Some("mine")) is .Ok(_)
+    assert (p.get("k") ?? "") == "mine"
+}
+
+test "r4 rotate cannot mint into declared member or ack identity" {
+    let a = Replica.new("node-a")
+    assert a.declare_members(["node-a", "node-a-e2"]) is .Ok(_)
+    let rotated = a.rotate_epoch()
+    assert rotated is .Ok(_)
+    assert a.effective_id() == "node-a-e3"
+    // Entropy form: candidate already declared as a member is an
+    // error and leaves the replica untouched.
+    let clone = Replica.new("node-a")
+    let candidate = match clone.rotate_epoch_with_entropy(test_seed(1)) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    let c = Replica.new("node-a")
+    assert c.declare_members(["node-a", candidate]) is .Ok(_)
+    assert c.rotate_epoch_with_entropy(test_seed(1)) is .Err(_)
+    assert c.effective_id() == "node-a"
+    assert c.epoch() == 1
+    assert c.try_put("k", "still-writes") is .Ok(_)
+}
+
+test "r4 prune rebuild keeps lamport spoofed maximal for conflicts" {
+    let p = Replica.new("node-p")
+    let s = crafted("node-s", 1, 10, "k", "vs", "node-m=1,node-s=1")
+    let m = crafted("node-m", 1, 10, "k", "vm", "node-m=1")
+    assert p.apply(s) is .Applied
+    assert p.apply(m) is .ConflictLost
+    assert p.open_conflict_count() == 1
+    let u1 = crafted("node-u", 1, 1, "other", "1", "node-u=1")
+    let u2 = crafted("node-u", 2, 2, "other", "2", "node-u=2")
+    assert p.apply(u1) is .Applied
+    assert p.apply(u2) is .Applied
+    assert p.declare_members(["node-p"]) is .Ok(_)
+    // Pruning u1 rebuilds the per-key frontier; the spoofed
+    // dominance claim must not suppress m there either.
+    assert p.prune_log_stable() is .Ok(1)
+    let t = crafted("node-t", 1, 11, "k", "vt", "node-t=1")
+    assert p.apply(t) is .ConflictWon
+    // s-m, t-s, and t-m divergences are all recorded.
+    assert p.open_conflict_count() == 3
+    assert (p.get("k") ?? "") == "vt"
+}
+
+test "r4 distinct authors bounded so local writes cannot brick" {
+    let p = Replica.new("node-p")
+    let i: u64 = 0
+    loop {
+        if i >= 1023 { break }
+        let op = crafted("n${i}", 1, 1, "k${i}", "v", "n${i}=1")
+        assert p.apply(op) is .Applied
+        i = i + 1
+    }
+    // The 1024th foreign author would leave no clock slot for the
+    // local effective id: rejected, and local writes still work.
+    let extra = crafted("n1023", 1, 1, "kx", "v", "n1023=1")
+    assert p.apply(extra) is .Rejected
+    assert p.try_put("mine", "x") is .Ok(_)
+    assert (p.get("mine") ?? "") == "x"
+    // At the full bound a further new author is still rejected,
+    // while known authors keep applying.
+    let extra2 = crafted("n1024", 1, 1, "ky", "v", "n1024=1")
+    assert p.apply(extra2) is .Rejected
+    let known = crafted("n0", 2, 2, "k0", "v2", "n0=2")
+    assert p.apply(known) is .Applied
+    // Export/import and batch header still decode at the bound.
+    assert Replica.import_state(p.export_state()) is .Ok(_)
+    assert decode_batch(encode_batch(p.make_batch())) is .Ok(_)
+}
+
+test "r4 encoded byte bound enforced on decode signed and apply" {
+    let a = Replica.new("node-a")
+    let big = "x"
+    let d: u64 = 0
+    loop {
+        if d >= 20 { break }
+        big = "${big}${big}"
+        d = d + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 9 { break }
+        let _ = a.put("k${i}", big)
+        i = i + 1
+    }
+    let fat = Batch { from: "node-a", clock: a.clock().encode(), ops: a.log_ops() }
+    let fat_json = encode_batch(fat)
+    assert fat_json.len() > max_batch_bytes()
+    assert decode_batch(fat_json) is .Err(_)
+    // Hand-enveloped with a valid signature, the oversized inner
+    // batch is still rejected before apply.
+    let seed = test_seed(3)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let signature = match sign_text(seed, "bloodstack-sync/signed-batch/v1", fat_json) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    let envelope = "{\"v\":1,\"signer\":\"node-a\",\"public_key\":\"${pub_hex}\",\"signature\":\"${signature}\",\"batch\":${std.json.encode<str>(fat_json)}}"
+    let trust = Vec.new<TrustedKey>()
+    trust.push(TrustedKey { node: "node-a", public_key: pub_hex })
+    assert decode_signed_batch(envelope, trust) is .Err(_)
+    let victim = Replica.new("node-b")
+    assert victim.apply_signed_batch(envelope, trust) is .Err(_)
+    assert victim.log_len() == 0
+    // Escape amplification in-process: quote values encode at 2x.
+    // Five 1 MiB quote values are ~10 MiB encoded: rejected whole
+    // even though raw field lengths sum under the bound. Three
+    // are ~6 MiB encoded: accepted (exact check, not 6x estimate).
+    let q = "\""
+    let e: u64 = 0
+    loop {
+        if e >= 20 { break }
+        q = "${q}${q}"
+        e = e + 1
+    }
+    let ops5 = Vec.new<Op>()
+    let j: u64 = 1
+    loop {
+        if j > 5 { break }
+        ops5.push(crafted("node-a", j, j, "q${j}", q, "node-a=${j}"))
+        j = j + 1
+    }
+    let stats5 = victim.apply_batch(Batch { from: "node-a", clock: "node-a=5", ops: ops5 })
+    assert stats5.rejected == 5
+    assert victim.log_len() == 0
+    let ops3 = Vec.new<Op>()
+    let k: u64 = 1
+    loop {
+        if k > 3 { break }
+        ops3.push(crafted("node-a", k, k, "q${k}", q, "node-a=${k}"))
+        k = k + 1
+    }
+    let stats3 = victim.apply_batch(Batch { from: "node-a", clock: "node-a=3", ops: ops3 })
+    assert stats3.applied == 3
+    assert stats3.rejected == 0
+}
+
+test "r4 signed ack claim alone cannot prune gc summary" {
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "v")
+    let _ = a.delete("k")
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    // Empty signed batch = pure ack attestation from node-b
+    // claiming the delete was seen. The ack records (signer is a
+    // member) and the tombstone compacts, but the summary is
+    // retained: pruning still needs a held proof operation.
+    let seed = test_seed(5)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let ack_batch = Batch { from: "node-b", clock: "node-a=2", ops: Vec.new<Op>() }
+    let signed_text = match encode_signed_batch(ack_batch, seed) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    let trust = Vec.new<TrustedKey>()
+    trust.push(TrustedKey { node: "node-b", public_key: pub_hex })
+    assert a.apply_signed_batch(signed_text, trust) is .Ok(_)
+    assert a.acks().len() == 1
+    assert a.compact_stable() is .Ok(1)
+    assert a.gc_stamp_count() == 1
+    assert a.prune_gc_summaries() is .Ok(0)
+    assert a.gc_stamp_count() == 1
+    let zombie = crafted("node-z", 1, 1, "k", "zombie", "node-z=1")
+    let _ = a.apply(zombie)
+    assert a.get("k") is .None
+}
+
+test "r5 chunked state round trip out of order with tamper negatives" {
+    let a = Replica.new("node-a")
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        let _ = a.put("key-${i}", repeat_x(200))
+        i = i + 1
+    }
+    let _ = a.delete("key-0")
+    let chunks = a.export_state_chunks(1024)
+    assert chunks is .Ok(_)
+    let docs = match chunks { .Ok(v) => v, .Err(_) => Vec.new<str>() }
+    assert docs.len() > 4
+    for doc in docs {
+        assert doc.len() <= max_state_chunk_doc_bytes()
+    }
+    // Any order reassembles.
+    let shuffled = Vec.new<str>()
+    let j = docs.len()
+    loop {
+        if j == 0 { break }
+        j = j - 1
+        shuffled.push(docs[j].clone())
+    }
+    let restored = Replica.import_state_chunks(shuffled)
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.log_len() == a.log_len()
+    assert back.get("key-0") is .None
+    assert (back.get("key-39") ?? "").len() == 200
+    // Missing, duplicate, and tampered chunks all fail closed.
+    let missing = Vec.new<str>()
+    let k: u64 = 0
+    loop {
+        if k + 1 >= docs.len() { break }
+        missing.push(docs[k].clone())
+        k = k + 1
+    }
+    assert Replica.import_state_chunks(missing) is .Err(_)
+    let dup = Vec.new<str>()
+    for doc in docs { dup.push(doc.clone()) }
+    dup.push(docs[0].clone())
+    assert Replica.import_state_chunks(dup) is .Err(_)
+    let tampered = Vec.new<str>()
+    for doc in docs { tampered.push(doc.clone()) }
+    tampered[0] = tampered[0].replace("key-1", "key-9")
+    assert Replica.import_state_chunks(tampered) is .Err(_)
+    // Chunks from two different states disagree on the manifest.
+    let other = Replica.new("node-b")
+    let _ = other.put("x", "y")
+    let other_docs = match other.export_state_chunks(1024) {
+        .Ok(v) => v, .Err(_) => Vec.new<str>(),
+    }
+    let mixed = Vec.new<str>()
+    for doc in docs { mixed.push(doc.clone()) }
+    mixed[0] = other_docs[0].clone()
+    assert Replica.import_state_chunks(mixed) is .Err(_)
+    assert Replica.import_state_chunks(Vec.new<str>()) is .Err(_)
+    assert a.export_state_chunks(512) is .Err(_)
+    assert a.export_state_chunks(max_state_chunk_bytes() + 1) is .Err(_)
+}
+
+test "r5 chunked state past 64 mib imports again" {
+    // Regression: export_state() emits this state happily, but the
+    // single-document import cap rejected it forever.
+    let a = Replica.new("node-a")
+    let big = "x"
+    let d: u64 = 0
+    loop {
+        if d >= 20 { break }
+        big = "${big}${big}"
+        d = d + 1
+    }
+    assert big.len() == max_value_bytes()
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        let _ = a.put("big-${i}", big)
+        i = i + 1
+    }
+    let whole = a.export_state()
+    assert whole.len() > max_state_bytes()
+    assert Replica.import_state(whole) is .Err(_)
+    let chunks = a.export_state_chunks(max_state_chunk_bytes())
+    assert chunks is .Ok(_)
+    let docs = match chunks { .Ok(v) => v, .Err(_) => Vec.new<str>() }
+    assert docs.len() > 16
+    let restored = Replica.import_state_chunks(docs)
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.log_len() == 64
+    assert (back.get("big-63") ?? "").len() == max_value_bytes()
+    assert back.frontier("node-a") == 64
+}
+
+test "r5 signed chunks bind manifest and reject downgrade and rollback" {
+    let seed = test_seed(11)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let a = Replica.new("node-a")
+    let _ = a.put("k", "old")
+    let old_docs = match a.export_state_chunks_signed(seed, 1024) {
+        .Ok(v) => v, .Err(_) => Vec.new<str>(),
+    }
+    let _ = a.delete("k")
+    let _ = a.put("k2", "new")
+    let docs = match a.export_state_chunks_signed(seed, 1024) {
+        .Ok(v) => v, .Err(_) => Vec.new<str>(),
+    }
+    let restored = Replica.import_state_chunks_signed(docs, pub_hex)
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.get("k") is .None
+    assert (back.get("k2") ?? "") == "new"
+    // Wrong trusted key, and the unsigned import refusing to
+    // silently ignore the signature.
+    let other_pub = match signing_public_key(test_seed(91)) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert Replica.import_state_chunks_signed(docs, other_pub) is .Err(_)
+    assert Replica.import_state_chunks(docs) is .Err(_)
+    // Unsigned chunks fed to the signed import fail closed.
+    let unsigned_docs = match a.export_state_chunks(1024) {
+        .Ok(v) => v, .Err(_) => Vec.new<str>(),
+    }
+    assert Replica.import_state_chunks_signed(unsigned_docs, pub_hex) is .Err(_)
+    // Tampering with signed chunk data breaks its checksum.
+    let tampered = Vec.new<str>()
+    for doc in docs { tampered.push(doc.clone()) }
+    tampered[0] = tampered[0].replace("node-a", "node-x")
+    assert Replica.import_state_chunks_signed(tampered, pub_hex) is .Err(_)
+    // Freshness: the older signed chunk set is a rollback.
+    assert Replica.import_state_chunks_signed_fresh(
+        old_docs, pub_hex, "node-a", a.clock()) is .Err(_)
+    assert Replica.import_state_chunks_signed_fresh(
+        docs, pub_hex, "node-x", VectorClock.new()) is .Err(_)
+    assert Replica.import_state_chunks_signed_fresh(
+        docs, pub_hex, "node-a", a.clock()) is .Ok(_)
+}
+
+test "r5 signed by default helpers reject spoof unsigned and relay" {
+    let seed_a = test_seed(21)
+    let seed_z = test_seed(121)
+    let pub_a = match signing_public_key(seed_a) { .Ok(v) => v, .Err(_) => "" }
+    let trust = Vec.new<TrustedKey>()
+    trust.push(TrustedKey { node: "node-a", public_key: pub_a.clone() })
+    let a = Replica.new("node-a")
+    let op = a.put("title", "signed")
+    let _ = a.put("body", "text")
+    // Sender helper: outbox and delta both emit signed documents.
+    let docs = a.make_signed_batches(seed_a)
+    assert docs is .Ok(_)
+    let doc_list = match docs { .Ok(v) => v, .Err(_) => Vec.new<str>() }
+    let b = Replica.new("node-b")
+    let applied = b.apply_signed_batches_atomic(doc_list, trust)
+    assert applied is .Ok(_)
+    assert (b.get("title") ?? "") == "signed"
+    let delta = a.make_signed_delta_batches(VectorClock.new(), seed_a)
+    assert delta is .Ok(_)
+    // An unsigned batch document is not accepted by the signed
+    // receiver, and nothing changes.
+    let c = Replica.new("node-c")
+    let unsigned = Vec.new<str>()
+    unsigned.push(encode_batch(a.make_batch()))
+    assert c.apply_signed_batches_atomic(unsigned, trust) is .Err(_)
+    assert c.log_len() == 0
+    // Actor spoof: an operation claiming node-a, signed with an
+    // attacker's seed, does not verify for node-a.
+    let spoof = crafted("node-a", 9, 9, "title", "pwned", "node-a=9")
+    let spoof_sig = match sign_op(spoof, seed_z) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert c.apply_signed_op(spoof, spoof_sig, trust) is .Err(_)
+    assert c.log_len() == 0
+    // The genuine signed operation applies through the same call.
+    let good_sig = match sign_op(op, seed_a) { .Ok(v) => v, .Err(_) => "" }
+    assert c.apply_signed_op(op, good_sig, trust) is .Ok(.Applied)
+    assert (c.get("title") ?? "") == "signed"
+    // A delta relaying a third party's operation cannot be signed
+    // by this replica: explicit error, nothing emitted.
+    let relay = Replica.new("node-r")
+    let _ = relay.apply(op)
+    assert relay.make_signed_delta_batches(VectorClock.new(), seed_z) is .Err(_)
+    // Atomic sequence: a bad second document rolls the first back.
+    let fresh_a = Replica.new("node-a")
+    let _ = fresh_a.put("one", "1")
+    let first = match fresh_a.make_signed_batches(seed_a) {
+        .Ok(v) => v, .Err(_) => Vec.new<str>(),
+    }
+    let sequence = Vec.new<str>()
+    for doc in first { sequence.push(doc.clone()) }
+    sequence.push(encode_batch(a.make_batch()))
+    let d = Replica.new("node-d")
+    assert d.apply_signed_batches_atomic(sequence, trust) is .Err(_)
+    assert d.log_len() == 0
+    assert d.get("one") is .None
+}
+
+test "r5 closed membership guard blocks stale non member resurrect" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "v")
+    let _ = a.put("x", "1")
+    let _ = a.delete("k")
+    assert a.membership_epoch() == 0
+    assert a.declare_members_closed(["node-a", "node-b"]) is .Ok(_)
+    assert a.membership_epoch() == 1
+    assert a.membership_guard_enabled()
+    // Re-declaring the same set is not a new generation.
+    assert a.declare_members(["node-b", "node-a"]) is .Ok(_)
+    assert a.membership_epoch() == 1
+    assert a.membership_guard_enabled()
+    let _ = exchange(mut a, mut b)
+    assert a.compact_stable() is .Ok(1)
+    let _ = b.put("proof", "seen")
+    let _ = exchange(mut a, mut b)
+    // Guarded prune: the safety assumption is now enforced.
+    assert a.prune_gc_summaries_guarded() is .Ok(1)
+    assert a.gc_stamp_count() == 0
+    // The r3 zombie now fails closed instead of resurrecting.
+    let zombie = crafted("node-z", 1, 1, "k", "zombie", "node-z=1")
+    assert a.apply(zombie) is .Rejected
+    assert a.apply_checked(zombie) is .Err(_)
+    assert a.get("k") is .None
+    assert !a.has_op("node-z:1")
+    // A fresh-stamped non-member write is rejected too: closed
+    // membership is an author allowlist, not just a stale filter.
+    let fresh = crafted("node-z", 2, 99, "k", "zombie2", "node-z=2")
+    assert a.apply(fresh) is .Rejected
+    assert a.get("k") is .None
+    // Members still write; changing the set bumps the epoch.
+    let _ = b.put("k", "alive")
+    let _ = exchange(mut a, mut b)
+    assert (a.get("k") ?? "") == "alive"
+    assert a.declare_members_closed(["node-a", "node-b", "node-c"]) is .Ok(_)
+    assert a.membership_epoch() == 2
+    // Guard and epoch survive export/import (payload v4).
+    let restored = Replica.import_state(a.export_state())
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.membership_epoch() == 2
+    assert back.membership_guard_enabled()
+    assert back.apply(zombie) is .Rejected
+    // Disabling is explicit, and only then can the zombie land.
+    assert back.set_membership_guard(false) is .Ok(_)
+    assert back.apply(zombie) is .ConflictLost
+    assert (back.get("k") ?? "") == "alive"
+}
+
+test "r5 guarded prune and guard require declared membership" {
+    let a = Replica.new("node-a")
+    assert a.set_membership_guard(true) is .Err(_)
+    assert a.prune_gc_summaries_guarded() is .Err(_)
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    // Declared but guard off: guarded prune still refuses.
+    assert a.prune_gc_summaries_guarded() is .Err(_)
+    assert a.set_membership_guard(true) is .Ok(_)
+    assert a.prune_gc_summaries_guarded() is .Ok(0)
+    // Crafted state: guard on with no members is inconsistent.
+    let payload = "{\"v\":4,\"node\":\"node-a\",\"epoch\":1,\"incarnation\":\"\",\"seq\":0,\"lamport\":0,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[],\"members\":[],\"acks\":[],\"gc_stamps\":[],\"pruned_ranges\":[],\"pruned\":[],\"forks\":[],\"membership_epoch\":1,\"membership_guard\":true,\"conflicts_dropped\":0}"
+    let doc = "{\"v\":2,\"checksum\":\"${sha256_hex(payload)}\",\"state\":${std.json.encode<str>(payload)}}"
+    assert Replica.import_state_strict(doc) is .Err(_)
+    // A v3 payload still imports, guard off and epoch 0.
+    let v3 = "{\"v\":3,\"node\":\"node-a\",\"epoch\":1,\"incarnation\":\"\",\"seq\":0,\"lamport\":0,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[],\"members\":[],\"acks\":[],\"gc_stamps\":[],\"pruned_ranges\":[],\"pruned\":[],\"forks\":[]}"
+    let v3_doc = "{\"v\":2,\"checksum\":\"${sha256_hex(v3)}\",\"state\":${std.json.encode<str>(v3)}}"
+    let imported = Replica.import_state_strict(v3_doc)
+    assert imported is .Ok(_)
+    let back = match imported { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.membership_epoch() == 0
+    assert !back.membership_guard_enabled()
+}
+
+test "r5 conflict cap loss is observable" {
+    // The dropped-attempt count itself is asserted in the r2
+    // hot-key cap test; here only its v4 persistence.
+    let payload = "{\"v\":4,\"node\":\"node-a\",\"epoch\":1,\"incarnation\":\"\",\"seq\":0,\"lamport\":0,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[],\"members\":[],\"acks\":[],\"gc_stamps\":[],\"pruned_ranges\":[],\"pruned\":[],\"forks\":[],\"membership_epoch\":0,\"membership_guard\":false,\"conflicts_dropped\":7}"
+    let doc = "{\"v\":2,\"checksum\":\"${sha256_hex(payload)}\",\"state\":${std.json.encode<str>(payload)}}"
+    let restored = Replica.import_state_strict(doc)
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-y") }
+    assert back.conflicts_dropped() == 7
 }

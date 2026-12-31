@@ -35,10 +35,57 @@ namespace bloodstack_sync
 // a peer that can deliver well-formed operations can still write, so
 // sign or encrypt at the transport layer if that matters.
 //
+// Tombstone garbage collection is causal-stability based: declare the
+// membership, record each member's ack frontier, and compact_stable()
+// drops only tombstones every member has seen. A compacted tombstone
+// leaves a retained stamp summary, so a late older put stays Stale and
+// can never resurrect the key; summaries are retained by
+// compact_stable() unconditionally (a Byzantine stale-stamped
+// put under a fresh id would otherwise resurrect the key) and
+// pruned only by the explicit, honest-closed-membership-only
+// prune_gc_summaries(). The
+// legacy compact_tombstones(before_lamport) keeps the same summary, so
+// it is resurrection-safe even when the caller compacts early.
+//
+// Conflicts carry a canonical pair identity (both operation ids, both
+// stamps and clocks, the winner, and resolution state), deduplicated
+// by that identity, and are detected against the causal frontier of
+// maximal operations per key, so the open-conflict set is the same in
+// every arrival order.
+//
+// Persistence is checksummed and atomic: export_state() emits a v2
+// envelope with a SHA-256 checksum over the state payload, and save()
+// writes via write_atomic, keeping the previous generation at
+// "<path>.bak" for load() recovery. Batches can be Ed25519-signed
+// (encode_signed_batch / apply_signed_batch) against a trusted-key
+// list; an unsigned batch is unauthenticated, as before. A replica
+// restored or cloned for a second live incarnation must rotate
+// before writing -- rotate_epoch_with_entropy() when two copies
+// of the same snapshot may both live, since deterministic
+// rotate_epoch() lands both on the same epoch -- so the new
+// incarnation mints operation ids under a fresh node identity
+// instead of reusing seq numbers.
+//
 // The wire format is JSON (see encode_batch / decode_batch). This package
-// owns no socket and no storage format beyond the JSON state export:
-// the caller moves batches over whatever transport it prefers and stores
-// export_state() wherever it prefers (save/load are thin file wrappers).
+// owns no socket: the caller moves batches over whatever transport it
+// prefers and stores export_state() wherever it prefers.
+//
+// Signed-by-default transport helpers (r5): make_signed_batches /
+// make_signed_delta_batches(_ranges) on the sender and
+// apply_signed_batches_atomic / apply_signed_op on the receiver are
+// the recommended network path -- every operation is bound to a
+// trusted Ed25519 key for its author, so actor spoofing fails
+// closed. The unsigned apply / apply_batch / encode_batch paths
+// remain for in-process or transport-authenticated use and are
+// unauthenticated by design. State larger than the single-document
+// max_state_bytes() cap moves with export_state_chunked /
+// import_state_chunks (signed: export_state_chunked_signed /
+// import_state_chunks_signed_fresh), each chunk bounded and the
+// whole document checksum-bound. Closed membership can be enforced
+// in code, not just promised by the caller:
+// declare_members_closed() makes apply() reject operations from
+// non-members, which is what makes prune_gc_summaries_guarded()
+// safe against stale non-member resurrection.
 
 // ---------- operation kinds and outcomes ----------
 
@@ -101,6 +148,53 @@ pub fn max_key_bytes() -> u64 { 1024 }
 pub fn max_value_bytes() -> u64 { 1048576 }
 pub fn max_lamport_drift() -> u64 { 1048576 }
 pub fn max_seq_gap() -> u64 { 1048576 }
+// Wire/state size bounds: a batch or state document past these is
+// rejected whole, before any operation is applied, so a crafted
+// payload cannot force unbounded decode/replay work. Legitimate
+// senders chunk deltas into batches of at most max_batch_ops().
+pub fn max_batch_ops() -> u64 { 16384 }
+// Encoded-size bound for one batch, enforced by the chunked delta
+// builders and encode_signed_batch: count alone is not a size bound
+// (16384 operations x 1 MiB values is a 16 GiB batch no receiver
+// accepts). Chunking estimates the JSON-escaped size, so every
+// chunk encodes within this bound. A single operation always fits:
+// its escaped value is at most ~6 MiB.
+pub fn max_batch_bytes() -> u64 { 8388608 }
+// Bound on a peer-supplied seen-range list processed by
+// ops_since_ranges / can_serve_delta: past this the request is
+// refused (empty delta / cannot serve) instead of forcing
+// unbounded merge/sort work from a small crafted request.
+pub fn max_seen_ranges() -> u64 { 65536 }
+// Bound on recorded conflicts retained; past this, new conflict
+// pairs are not recorded (LWW convergence is unaffected), so a
+// Byzantine peer minting concurrent writes cannot grow the
+// conflict log without bound.
+pub fn max_conflicts() -> u64 { 65536 }
+pub fn max_state_ops() -> u64 { 1048576 }
+pub fn max_state_bytes() -> u64 { 67108864 }
+// Chunked state transfer bounds: one chunk carries at most
+// max_state_chunk_bytes() of state text (its JSON document is at
+// most max_state_chunk_doc_bytes()), a transfer has at most
+// max_state_chunks() chunks, and the reassembled document is at
+// most max_chunked_state_bytes(). The single-document
+// import_state cap stays max_state_bytes(); chunking is how a
+// state past that cap (which export_state() happily emits) can be
+// imported again without an unbounded allocation: every bound is
+// checked before the document is joined or parsed.
+pub fn max_state_chunk_bytes() -> u64 { 4194304 }
+pub fn default_state_chunk_bytes() -> u64 { 1048576 }
+pub fn max_state_chunk_doc_bytes() -> u64 { 8454144 }
+pub fn max_state_chunks() -> u64 { 16384 }
+pub fn max_chunked_state_bytes() -> u64 { 536870912 }
+pub fn max_members() -> u64 { 1024 }
+// Encoded vector-clock ceiling: 1024 entries of at most
+// "<64-byte node>=<19-digit count>" plus commas. decode rejects
+// longer text before splitting it, so a crafted clock string cannot
+// force unbounded split/parse work.
+pub fn max_clock_bytes() -> u64 { 87039 }
+// Per-key causal-frontier cap: bounds the per-apply scan of maximal
+// operations for one hot key under concurrent-writer flooding.
+pub fn max_key_frontier() -> u64 { 1024 }
 
 // One operation in the log. `id` is "${node}:${seq}" and is globally
 // unique as long as node ids are unique. `clock` is the writer's vector
@@ -131,18 +225,92 @@ pub struct Entry {
     pub clock: str
 }
 
-// A recorded concurrent divergence on one key. The LWW winner is named
-// in winner_node and is the value the replica holds after the merge.
+// A recorded concurrent divergence on one key. Identity is the
+// canonical operation pair: `id` is a SHA-256 digest over the key and
+// the two operation ids in sorted order, so the same divergence
+// detected from either merge direction, or in any arrival order,
+// deduplicates to one record. Both operations are named in full (id,
+// seq, lamport, clock snapshot) for audit and reconciliation;
+// winner_op_id/winner_node name the LWW winner. A conflict is
+// resolved when a later operation causally dominates both sides
+// (resolved_by holds that operation's id) or when resolve_conflict
+// writes such an operation explicitly. The existing_*/incoming_*
+// fields keep the orientation of first detection.
 pub struct Conflict {
+    pub id: str
     pub key: str
     pub existing_value: str
     pub existing_deleted: bool
     pub existing_node: str
+    pub existing_op_id: str
+    pub existing_seq: u64
+    pub existing_lamport: u64
+    pub existing_clock: str
     pub incoming_value: str
     pub incoming_deleted: bool
     pub incoming_node: str
+    pub incoming_op_id: str
+    pub incoming_seq: u64
+    pub incoming_lamport: u64
+    pub incoming_clock: str
     pub winner_node: str
+    pub winner_op_id: str
     pub lamport: u64
+    pub resolved: bool
+    pub resolved_by: str
+}
+
+// Retained summary of a garbage-collected tombstone: just the winning
+// delete's stamp and clock, no value. While a summary is retained, an
+// older put for the key is Stale instead of resurrecting it. Summaries
+// are persisted in the state export and pruned only under causal
+// stability (see compact_stable).
+pub struct GcStamp {
+    pub key: str
+    pub lamport: u64
+    pub node: str
+    pub seq: u64
+    pub clock: str
+}
+
+// One member's acknowledged frontier, as last reported to this
+// replica. Acks only move forward. The caller must authenticate the
+// source (apply_signed_batch and exchange record acks only from
+// verified/in-process peers); a forged ack can make GC run early,
+// though retained stamp summaries still prevent resurrection until
+// the stricter summary-prune condition also holds.
+pub struct Ack {
+    pub node: str
+    pub clock: str
+}
+
+// A trusted Ed25519 public key for one node identity, hex-encoded
+// (64 hex chars). Used to verify signed batches.
+pub struct TrustedKey {
+    pub node: str
+    pub public_key: str
+}
+
+// One pruned operation's retained identity and content digest.
+pub struct PrunedOp {
+    pub id: str
+    pub digest: str
+}
+
+// Evidence that one operation id was presented with two different
+// contents (fork equivocation): the digest held here and the digest
+// of the rejected presentation. Recorded on every fork rejection
+// (deduplicated, capped) so the caller can gossip or audit it; the
+// held operation always wins locally, so two replicas that accepted
+// opposite sides of a fork stay divergent until an operator resolves
+// it (for example by retiring the forked identity with rotate_epoch
+// on one side and re-bootstrapping). Evidence persists in state
+// export/import (payload v3), with the held digest verified
+// against the held operation on import.
+pub struct ForkEvidence {
+    pub op_id: str
+    pub held_digest: str
+    pub rejected_digest: str
 }
 
 // A set of operations plus the sender's clock, ready to encode as JSON
@@ -167,6 +335,49 @@ pub struct SeenRange {
 
 // Node ids appear inside operation ids and encoded vector clocks, so
 // they are restricted to letters, digits, '-' and '_'.
+// True when `node` matches the epoch-incarnation shape
+// "${base}-e${digits}" that rotate_epoch() mints. Such ids are
+// reserved: a fresh replica may not claim one as its base identity
+// (try_new / local writes in epoch 1 reject it), because it would
+// collide with the rotated incarnation of `base` and mint colliding
+// operation ids. Imported epoch-1 state under a reserved id can
+// still be read and rotated away from.
+pub fn is_reserved_epoch_id(node: str) -> bool {
+    // Deterministic incarnation: "${base}-e${digits}".
+    let i = node.len()
+    loop {
+        if i == 0 { break }
+        let b = node.byte(i - 1)
+        if b < 48 || b > 57 { break }
+        i = i - 1
+    }
+    if i < node.len() && i >= 3
+        && node.byte(i - 1) == 101 && node.byte(i - 2) == 45 {
+        return true
+    }
+    // Entropy incarnation: "${base}-e${digits}-${24 hex}".
+    if node.len() < 29 { return false }
+    let dash = node.len() - 25
+    if node.byte(dash) != 45 { return false }
+    let j = dash + 1
+    loop {
+        if j >= node.len() { break }
+        let b = node.byte(j)
+        let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !hex { return false }
+        j = j + 1
+    }
+    // The part before the dash must itself end in "-e${digits}".
+    let k = dash
+    loop {
+        if k == 0 { break }
+        let b = node.byte(k - 1)
+        if b < 48 || b > 57 { break }
+        k = k - 1
+    }
+    k < dash && k >= 3 && node.byte(k - 1) == 101 && node.byte(k - 2) == 45
+}
+
 pub fn is_valid_node_id(node: str) -> bool {
     if node.is_empty() || node.len() > 64 { return false }
     let i: u64 = 0
@@ -227,11 +438,16 @@ pub fn VectorClock.new() -> VectorClock {
     VectorClock { entries: Vec.new<ClockEntry>() }
 }
 
+// Counter for `node` (0 when absent). Entries are a public field, so
+// a hand-built clock may carry duplicate entries for one node; the
+// counter is the maximum over duplicates, matching merge/set_max
+// join semantics everywhere (get, compare, encode).
 pub fn VectorClock.get(c: VectorClock, node: str) -> u64 {
+    let best: u64 = 0
     for e in c.entries {
-        if e.node == node { return e.count }
+        if e.node == node && e.count > best { best = e.count }
     }
-    0
+    best
 }
 
 // Increment one node's counter; returns the new count. Saturates at
@@ -250,26 +466,46 @@ pub fn VectorClock.tick(mut c: VectorClock, node: str) -> u64 {
 // only advance over operations actually in the log.
 pub fn VectorClock.set_max(mut c: VectorClock, node: str, count: u64) {
     let bounded = if count > max_clock_count() { max_clock_count() } else { count }
-    let out = Vec.new<ClockEntry>()
-    let found = false
-    for e in c.entries {
-        let entry = e.clone()
-        if entry.node == node {
-            found = true
-            if bounded > entry.count { entry.count = bounded }
+    let i: u64 = 0
+    loop {
+        if i >= c.entries.len() { break }
+        if c.entries[i].node == node {
+            if bounded > c.entries[i].count { c.entries[i].count = bounded }
+            return
         }
-        out.push(entry)
+        i = i + 1
     }
-    if !found && bounded > 0 {
-        out.push(ClockEntry { node: node.clone(), count: bounded })
+    if bounded > 0 {
+        c.entries.push(ClockEntry { node: node.clone(), count: bounded })
     }
-    c.entries = out
 }
 
 // Element-wise maximum with another clock (the merge / join operation).
 pub fn VectorClock.merge(mut c: VectorClock, other: VectorClock) {
+    // Index first occurrence per node: set_max per entry is a linear
+    // scan, making merge of two 1024-entry clocks (ack recording,
+    // stable frontier) quadratic. Updating the first duplicate to
+    // the maximum preserves get/encode join semantics.
+    let index = Map.new<str, u64>()
+    let i: u64 = 0
+    loop {
+        if i >= c.entries.len() { break }
+        if index.lookup(c.entries[i].node.clone()) is .None {
+            index.insert(c.entries[i].node.clone(), i)
+        }
+        i = i + 1
+    }
     for e in other.entries {
-        c.set_max(e.node, e.count)
+        let bounded = if e.count > max_clock_count() { max_clock_count() } else { e.count }
+        if bounded == 0 { continue }
+        let pos = index.lookup(e.node.clone())
+        if pos is .Some(_) {
+            let at = pos ?? 0
+            if bounded > c.entries[at].count { c.entries[at].count = bounded }
+        } else {
+            index.insert(e.node.clone(), c.entries.len())
+            c.entries.push(ClockEntry { node: e.node.clone(), count: bounded })
+        }
     }
 }
 
@@ -287,13 +523,30 @@ pub fn VectorClock.clone_clock(c: VectorClock) -> VectorClock {
 pub fn VectorClock.compare(c: VectorClock, other: VectorClock) -> Relation {
     let less = false
     let greater = false
+    // Duplicate entries (hand-built clocks) join by maximum on both
+    // sides, so compare agrees with get/encode.
+    let other_map = Map.new<str, u64>()
+    for e in other.entries {
+        let prev = other_map.lookup(e.node.clone()) ?? 0
+        if e.count > prev { other_map.insert(e.node.clone(), e.count) }
+    }
+    let self_map = Map.new<str, u64>()
     for e in c.entries {
-        let o = other.get(e.node)
-        if e.count < o { less = true }
-        if e.count > o { greater = true }
+        let prev = self_map.lookup(e.node.clone()) ?? 0
+        if e.count > prev { self_map.insert(e.node.clone(), e.count) }
+    }
+    let seen = std.Set.new<str>()
+    for e in c.entries {
+        if !seen.insert(e.node.clone()) { continue }
+        let mine = self_map.lookup(e.node.clone()) ?? 0
+        let o = other_map.lookup(e.node.clone()) ?? 0
+        if mine < o { less = true }
+        if mine > o { greater = true }
     }
     for e in other.entries {
-        if c.get(e.node) < e.count { less = true }
+        if !seen.contains(e.node) && (other_map.lookup(e.node.clone()) ?? 0) > 0 {
+            less = true
+        }
     }
     if less && greater { return .Concurrent }
     if less { return .Before }
@@ -314,21 +567,41 @@ pub fn VectorClock.is_concurrent(c: VectorClock, other: VectorClock) -> bool {
 // Canonical encoding: "node=count" pairs sorted by node, comma-joined.
 // The empty clock encodes as "".
 pub fn VectorClock.encode(c: VectorClock) -> str {
-    let nodes = Vec.new<str>()
+    // Canonical form: duplicate entries join by maximum, so encode
+    // output always decodes (decode rejects duplicate nodes).
+    let best = Map.new<str, u64>()
     for e in c.entries {
-        if e.count > 0 { nodes.push(e.node.clone()) }
+        let prev = best.lookup(e.node.clone()) ?? 0
+        if e.count > prev { best.insert(e.node.clone(), e.count) }
     }
-    nodes.sort()
+    let live = Vec.new<ClockEntry>()
+    let emitted = std.Set.new<str>()
+    for e in c.entries {
+        if !emitted.insert(e.node.clone()) { continue }
+        let count = best.lookup(e.node.clone()) ?? 0
+        if count > 0 {
+            live.push(ClockEntry { node: e.node.clone(), count: count })
+        }
+    }
+    live.sort_by({ x, y =>
+        if x.node < y.node { return .Less }
+        if x.node > y.node { return .Greater }
+        .Equal
+    })
     let parts = Vec.new<str>()
-    for node in nodes {
-        parts.push("${node}=${c.get(node)}")
+    for e in live {
+        parts.push("${e.node}=${e.count}")
     }
     std.text.join(parts, ",")
 }
 
 pub fn VectorClock.decode(text: str) -> Result<VectorClock, str> {
+    if text.len() > max_clock_bytes() {
+        return .Err("vector clock text too large: ${text.len()} bytes")
+    }
     let clock = VectorClock.new()
     if text.is_empty() { return .Ok(clock) }
+    let seen = std.Set.new<str>()
     for part in text.split(",") {
         let pair = part.split("=")
         if pair.len() != 2 { return .Err("bad vector clock entry: ${part}") }
@@ -343,10 +616,10 @@ pub fn VectorClock.decode(text: str) -> Result<VectorClock, str> {
         if clock.entries.len() >= max_clock_entries() {
             return .Err("too many entries in vector clock")
         }
-        if clock.get(pair[0]) > 0 {
+        if !seen.insert(pair[0].clone()) {
             return .Err("duplicate node in vector clock: ${pair[0]}")
         }
-        clock.set_max(pair[0], count)
+        clock.entries.push(ClockEntry { node: pair[0].clone(), count: count })
     }
     .Ok(clock)
 }
@@ -396,6 +669,14 @@ pub fn validate_op(op: Op) -> Result<bool, str> {
         return .Err(match clock { .Err(m) => m, .Ok(_) => "bad clock" })
     }
     let decoded = match clock { .Ok(c) => c, .Err(_) => VectorClock.new() }
+    if decoded.encode() != op.clock {
+        // One semantic clock, one encoding: a reordered or
+        // zero-padded clock string is a different byte content for
+        // the same operation id, which fork detection would reject
+        // as equivocation on redelivery. Require canonical form so
+        // honest redelivery is always Duplicate, never a fork.
+        return .Err("operation clock is not in canonical form: ${op.clock}")
+    }
     if decoded.get(op.node) != op.seq {
         return .Err("operation clock must contain ${op.node}=${op.seq}: ${op.clock}")
     }
@@ -417,10 +698,104 @@ priv fn ops_equal(a: Op, b: Op) -> bool {
         && a.clock == b.clock && a.wall_ms == b.wall_ms
 }
 
+// ---------- digests and hex ----------
+
+// SHA-256 of the UTF-8 bytes, lowercase hex. Used for state checksums,
+// conflict identity, pruned-operation digests, and signing payloads.
+pub fn sha256_hex(text: str) -> str {
+    hex_encode_vec(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn hex_encode_vec(digest: [u8; 32]) -> str {
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        let b = digest[i]
+        buf.push_byte(hex.byte((b >> 4).to_u64()))
+        buf.push_byte(hex.byte((b & 15).to_u64()))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn hex_encode_bytes(data: Vec<u8>) -> str {
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    for b in data {
+        buf.push_byte(hex.byte((b >> 4).to_u64()))
+        buf.push_byte(hex.byte((b & 15).to_u64()))
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn hex_nibble(b: u8) -> Result<u8, str> {
+    if b >= 48 && b <= 57 { return .Ok(b - 48) }
+    if b >= 97 && b <= 102 { return .Ok(b - 87) }
+    if b >= 65 && b <= 70 { return .Ok(b - 55) }
+    .Err("bad hex digit")
+}
+
+// Strict hex decode: even length, hex digits only, exact byte length
+// when `want` is nonzero.
+priv fn hex_decode(text: str, want: u64) -> Result<Vec<u8>, str> {
+    if text.len() % 2 != 0 { return .Err("hex string has odd length") }
+    if want > 0 && text.len() != want * 2 {
+        return .Err("hex string must encode ${want} bytes")
+    }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let hi = hex_nibble(text.byte(i))
+        if hi is .Err(_) { return .Err("bad hex digit") }
+        let lo = hex_nibble(text.byte(i + 1))
+        if lo is .Err(_) { return .Err("bad hex digit") }
+        let h = match hi { .Ok(v) => v, .Err(_) => 0 }
+        let l = match lo { .Ok(v) => v, .Err(_) => 0 }
+        out.push((h << 4) | l)
+        i = i + 2
+    }
+    .Ok(out)
+}
+
+priv fn is_hex64(text: str) -> bool {
+    text.len() == 64 && hex_decode(text, 32) is .Ok(_)
+}
+
+// Canonical, ambiguity-free field framing for digests/signatures:
+// each field is length-prefixed, so no field content can forge a
+// boundary.
+priv fn framed(parts: Vec<str>) -> str {
+    let out = ""
+    for p in parts {
+        out = "${out}${p.len()}:${p};"
+    }
+    out
+}
+
+// Digest of an operation's full content, retained when the operation
+// is pruned from the log so a redelivery with different content is
+// still detected as a fork.
+priv fn op_digest(op: Op) -> str {
+    sha256_hex(framed([
+        "bloodstack-sync/op-digest/v1", op.id.clone(), op.node.clone(),
+        "${op.seq}", "${op.lamport}",
+        if op.kind is .Delete { "delete" } else { "put" },
+        op.key.clone(), op.value.clone(), op.clock.clone(),
+        "${op.wall_ms}",
+    ]))
+}
+
 // ---------- replica ----------
 
 pub struct Replica {
     node: str
+    epoch: u64
+    // Entropy incarnation id minted by rotate_epoch_with_entropy;
+    // empty means the deterministic "${node}-e${epoch}" form.
+    incarnation: str
     seq: u64
     lamport: u64
     clock: VectorClock
@@ -429,6 +804,49 @@ pub struct Replica {
     outbox: Vec<Op>
     conflict_log: Vec<Conflict>
     online: bool
+    // Causal-stability GC: declared membership and per-member ack
+    // frontiers; retained tombstone stamp summaries.
+    members: Vec<str>
+    // Membership generation: 0 before the first declaration, +1 on
+    // every declaration that changes the member set. Persisted so
+    // a restart cannot silently roll membership back a generation.
+    membership_epoch: u64
+    // Closed-membership guard: when true, live apply() rejects
+    // operations whose author is not a declared member (the local
+    // effective id excepted). This enforces in code the assumption
+    // prune_gc_summaries() used to leave to the caller.
+    membership_guard: bool
+    // Conflict recording attempts dropped because max_conflicts()
+    // was reached (one pair can be attempted twice, from
+    // append_log and from apply). The cap itself is unchanged
+    // (LWW convergence never depended on the log); this makes the
+    // loss observable instead of silent. Historical:
+    // clear_conflicts() does not reset it.
+    conflicts_dropped: u64
+    acks: Vec<Ack>
+    gc_stamps: Vec<GcStamp>
+    // Operations pruned from the log under causal stability, as
+    // per-node seq ranges plus a content digest per pruned id, so
+    // redelivery is still Duplicate/fork-checked and the frontier
+    // stays derivable.
+    pruned: Vec<SeenRange>
+    pruned_ops: Vec<PrunedOp>
+    fork_log: Vec<ForkEvidence>
+    pruned_digests: Map<str, str>
+    // Indexes keeping apply/lookup O(1) instead of rescanning the log
+    // or entries per operation (the old quadratic paths): operation
+    // id -> log position, key -> entry position, key -> GC summary
+    // position, key -> positions of maximal (causal-frontier)
+    // operations for that key.
+    op_index: Map<str, u64>
+    conflict_index: Map<str, u64>
+    conflict_by_key: Map<str, Vec<u64>>
+    entry_index: Map<str, u64>
+    gc_index: Map<str, u64>
+    key_frontier: Map<str, Vec<u64>>
+    // Highest seq held per node (including ahead of a frontier gap
+    // and pruned operations): the causal snapshot local writes claim.
+    seen_max: VectorClock
 }
 
 // Create a replica for `node`, rejecting an invalid node id. Node ids
@@ -439,6 +857,9 @@ pub struct Replica {
 pub fn Replica.try_new(node: str) -> Result<Replica, str> {
     if !is_valid_node_id(node) {
         return .Err("bad node id: ${node}")
+    }
+    if is_reserved_epoch_id(node) {
+        return .Err("node id is reserved for epoch incarnations: ${node}")
     }
     .Ok(Replica.new(node))
 }
@@ -451,6 +872,8 @@ pub fn Replica.try_new(node: str) -> Result<Replica, str> {
 pub fn Replica.new(node: str) -> Replica {
     Replica {
         node: node.clone(),
+        epoch: 1,
+        incarnation: "",
         seq: 0,
         lamport: 0,
         clock: VectorClock.new(),
@@ -459,11 +882,157 @@ pub fn Replica.new(node: str) -> Replica {
         outbox: Vec.new<Op>(),
         conflict_log: Vec.new<Conflict>(),
         online: true,
+        members: Vec.new<str>(),
+        membership_epoch: 0,
+        membership_guard: false,
+        conflicts_dropped: 0,
+        acks: Vec.new<Ack>(),
+        gc_stamps: Vec.new<GcStamp>(),
+        pruned: Vec.new<SeenRange>(),
+        pruned_ops: Vec.new<PrunedOp>(),
+        fork_log: Vec.new<ForkEvidence>(),
+        pruned_digests: Map.new<str, str>(),
+        op_index: Map.new<str, u64>(),
+        conflict_index: Map.new<str, u64>(),
+        conflict_by_key: Map.new<str, Vec<u64>>(),
+        entry_index: Map.new<str, u64>(),
+        gc_index: Map.new<str, u64>(),
+        key_frontier: Map.new<str, Vec<u64>>(),
+        seen_max: VectorClock.new(),
     }
 }
 
 pub fn Replica.node_id(r: Replica) -> str {
     r.node.clone()
+}
+
+pub fn Replica.epoch(r: Replica) -> u64 {
+    r.epoch
+}
+
+// The identity operations are minted under: the node id itself in
+// epoch 1, "${node}-e${epoch}" after rotate_epoch(). Frontier,
+// membership, acks, and trusted keys all name effective ids.
+pub fn Replica.effective_id(r: Replica) -> str {
+    if !r.incarnation.is_empty() { return r.incarnation.clone() }
+    if r.epoch <= 1 { return r.node.clone() }
+    "${r.node}-e${r.epoch}"
+}
+
+// Start a new incarnation of this replica: seq restarts under a fresh
+// effective node id, so a restored/cloned state can write alongside
+// the original without minting colliding operation ids. Lamport,
+// log, entries, and frontier are retained (history is shared; only
+// the minting identity changes). The outbox is cleared: queued
+// operations belong to the previous incarnation's delivery, and the
+// operations themselves remain in the log for delta sync. Membership
+// and acks are retained but name the old effective id; re-declare
+// membership with the new effective id before relying on GC.
+// Returns the new effective id, or Err when it would not be a valid
+// node id (base id too long) or the epoch is exhausted.
+pub fn Replica.rotate_epoch(mut r: Replica) -> Result<str, str> {
+    if !is_valid_node_id(r.node) {
+        return .Err("bad node id: ${r.node}")
+    }
+    if r.epoch >= 999999999 {
+        return .Err("epoch exhausted for node ${r.node}; choose a new node id")
+    }
+    // Skip incarnation ids already present in this replica's
+    // history (a previous clone's operations were received here):
+    // minting under one would reuse its seq numbers and fork.
+    // Two clones rotated from the same snapshot still land on the
+    // same epoch -- neither history contains the other's
+    // incarnation -- so rotate only one live copy per snapshot, or
+    // give the second copy a fresh node id.
+    let next = r.epoch + 1
+    loop {
+        if next >= 999999999 {
+            return .Err("epoch exhausted for node ${r.node}; choose a new node id")
+        }
+        let candidate = "${r.node}-e${next}"
+        if !is_valid_node_id(candidate) {
+            return .Err("effective node id too long: ${candidate}")
+        }
+        // Also skip ids declared as members or ack sources: that
+        // peer may not have written yet, so history cannot see it,
+        // but minting under its identity would collide when it does.
+        let claimed = r.members.contains(candidate)
+        for ack in r.acks {
+            if ack.node == candidate { claimed = true }
+        }
+        if !claimed
+            && r.seen_max.get(candidate) == 0 && r.clock.get(candidate) == 0 {
+            break
+        }
+        next = next + 1
+    }
+    let effective = "${r.node}-e${next}"
+    r.epoch = next
+    r.incarnation = ""
+    r.seq = 0
+    r.outbox = Vec.new<Op>()
+    .Ok(effective)
+}
+
+// Rotate with caller-supplied entropy: the new incarnation id is
+// "${node}-e${epoch}-${24 hex of SHA-256(entropy)}", so two live
+// clones restored from the SAME snapshot -- which deterministic
+// rotate_epoch() would land on the same epoch and colliding
+// operation ids -- mint under different identities as long as each
+// supplies independent entropy (at least 16 bytes from a
+// cryptographic source; the same entropy twice is the same
+// incarnation, by construction). This is the rotation to use
+// whenever more than one copy of a snapshot may be live. The
+// incarnation id persists in state export/import.
+pub fn Replica.rotate_epoch_with_entropy(mut r: Replica, entropy: Vec<u8>) -> Result<str, str> {
+    if !is_valid_node_id(r.node) {
+        return .Err("bad node id: ${r.node}")
+    }
+    if entropy.len() < 16 {
+        return .Err("epoch entropy must be at least 16 bytes, got ${entropy.len()}")
+    }
+    if entropy.len() > 128 {
+        return .Err("epoch entropy is too long: ${entropy.len()} bytes")
+    }
+    let degenerate = true
+    for b in entropy {
+        if b != entropy[0] { degenerate = false }
+    }
+    if degenerate {
+        return .Err("epoch entropy looks degenerate")
+    }
+    if r.epoch >= 999999999 {
+        return .Err("epoch exhausted for node ${r.node}; choose a new node id")
+    }
+    let digest = sha256_hex(framed([
+        "bloodstack-sync/epoch-entropy/v1", hex_encode_bytes(entropy),
+    ]))
+    let suffix_buf = std.bytes.Bytes.new()
+    let si: u64 = 0
+    loop {
+        if si >= 24 { break }
+        suffix_buf.push_byte(digest.byte(si))
+        si = si + 1
+    }
+    let suffix = suffix_buf.to_str() ?? ""
+    let next = r.epoch + 1
+    let candidate = "${r.node}-e${next}-${suffix}"
+    if !is_valid_node_id(candidate) {
+        return .Err("effective node id too long: ${candidate}")
+    }
+    let claimed = r.members.contains(candidate)
+    for ack in r.acks {
+        if ack.node == candidate { claimed = true }
+    }
+    if candidate == r.effective_id() || claimed
+        || r.seen_max.get(candidate) > 0 || r.clock.get(candidate) > 0 {
+        return .Err("epoch incarnation already in history or membership: ${candidate}; supply fresh entropy")
+    }
+    r.epoch = next
+    r.incarnation = candidate.clone()
+    r.seq = 0
+    r.outbox = Vec.new<Op>()
+    .Ok(candidate)
 }
 
 pub fn Replica.lamport_now(r: Replica) -> u64 {
@@ -491,14 +1060,231 @@ pub fn Replica.set_online(mut r: Replica, online: bool) {
 
 // ---------- local writes ----------
 
-// Advance the frontier for `node` over operations now contiguously in
-// the log. This is the only way a replica frontier moves: never by
-// merging a claimed clock, never by jumping to an operation's seq.
+// Advance the frontier for `node` over operations now contiguously
+// held (in the log or pruned under causal stability). This is the
+// only way a replica frontier moves: never by merging a claimed
+// clock, never by jumping to an operation's seq.
 priv fn Replica.advance_frontier(mut r: Replica, node: str) {
     loop {
         let next = r.clock.get(node) + 1
         if !r.has_op("${node}:${next}") { break }
         r.clock.set_max(node, next)
+    }
+}
+
+// LWW stamp order between two operations: higher lamport, then
+// higher node id, then higher seq. Total and deterministic.
+priv fn op_stamp_wins(a: Op, b: Op) -> bool {
+    if a.lamport != b.lamport { return a.lamport > b.lamport }
+    if a.node != b.node { return b.node < a.node }
+    a.seq > b.seq
+}
+
+priv fn ops_diverge(a: Op, b: Op) -> bool {
+    let a_deleted = a.kind is .Delete
+    let b_deleted = b.kind is .Delete
+    a_deleted != b_deleted || (!a_deleted && a.value != b.value)
+}
+
+// Canonical conflict identity for an operation pair on one key.
+pub fn conflict_id(key: str, op_a: str, op_b: str) -> str {
+    let lo = if op_a < op_b { op_a.clone() } else { op_b.clone() }
+    let hi = if op_a < op_b { op_b.clone() } else { op_a.clone() }
+    sha256_hex(framed(["bloodstack-sync/conflict/v1", key.clone(), lo, hi]))
+}
+
+// Record one concurrent divergent pair, deduplicated by canonical
+// identity: the same pair detected again (either direction, any
+// arrival order) is one record.
+priv fn Replica.record_conflict_pair(mut r: Replica, existing: Op, incoming: Op) {
+    let id = conflict_id(incoming.key, existing.id, incoming.id)
+    if r.conflict_index.lookup(id.clone()) is .Some(_) { return }
+    if r.conflict_log.len() >= max_conflicts() {
+        if r.conflicts_dropped < max_lamport() {
+            r.conflicts_dropped = r.conflicts_dropped + 1
+        }
+        return
+    }
+    let incoming_won = op_stamp_wins(incoming, existing)
+    r.conflict_log.push(Conflict {
+        id: id.clone(),
+        key: incoming.key.clone(),
+        existing_value: existing.value.clone(),
+        existing_deleted: existing.kind is .Delete,
+        existing_node: existing.node.clone(),
+        existing_op_id: existing.id.clone(),
+        existing_seq: existing.seq,
+        existing_lamport: existing.lamport,
+        existing_clock: existing.clock.clone(),
+        incoming_value: incoming.value.clone(),
+        incoming_deleted: incoming.kind is .Delete,
+        incoming_node: incoming.node.clone(),
+        incoming_op_id: incoming.id.clone(),
+        incoming_seq: incoming.seq,
+        incoming_lamport: incoming.lamport,
+        incoming_clock: incoming.clock.clone(),
+        winner_node: if incoming_won { incoming.node.clone() } else { existing.node.clone() },
+        winner_op_id: if incoming_won { incoming.id.clone() } else { existing.id.clone() },
+        lamport: if incoming.lamport > existing.lamport { incoming.lamport } else { existing.lamport },
+        resolved: false,
+        resolved_by: "",
+    })
+    let pos = r.conflict_log.len() - 1
+    r.conflict_index.insert(id.clone(), pos)
+    let by_key = match r.conflict_by_key.lookup(incoming.key.clone()) {
+        .Some(v) => v,
+        .None => Vec.new<u64>(),
+    }
+    by_key.push(pos)
+    r.conflict_by_key.insert(incoming.key.clone(), by_key)
+}
+
+// Rebuild conflict indexes from conflict_log (state import).
+priv fn Replica.rebuild_conflict_indexes(mut r: Replica) {
+    r.conflict_index = Map.new<str, u64>()
+    r.conflict_by_key = Map.new<str, Vec<u64>>()
+    let i: u64 = 0
+    loop {
+        if i >= r.conflict_log.len() { break }
+        let c = r.conflict_log[i].clone()
+        r.conflict_index.insert(c.id.clone(), i)
+        let by_key = match r.conflict_by_key.lookup(c.key.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<u64>(),
+        }
+        by_key.push(i)
+        r.conflict_by_key.insert(c.key.clone(), by_key)
+        i = i + 1
+    }
+}
+
+// Mark open conflicts on op's key resolved when op causally dominates
+// both sides: the divergence has been superseded by a write that saw
+// both. This keeps the open-conflict set arrival-order independent
+// even when a resolving write arrives before one side of the pair.
+priv fn Replica.mark_resolved_by(mut r: Replica, op: Op) {
+    if r.conflict_log.is_empty() { return }
+    let positions = match r.conflict_by_key.lookup(op.key.clone()) {
+        .Some(v) => v,
+        .None => Vec.new<u64>(),
+    }
+    if positions.is_empty() { return }
+    let op_clock = match VectorClock.decode(op.clock) {
+        .Ok(c) => c,
+        .Err(_) => return,
+    }
+    for i in positions {
+        let c = r.conflict_log[i].clone()
+        // A resolving write honestly observed both sides, so its
+        // lamport exceeds both sides' lamports. A crafted low-stamp
+        // operation whose clock merely CLAIMS both sides (actor
+        // spoof) must not mark the conflict resolved and block
+        // resolve_conflict.
+        if !c.resolved && c.key == op.key && op.lamport > c.lamport
+            && c.existing_op_id != op.id && c.incoming_op_id != op.id {
+            let a_clock = match VectorClock.decode(c.existing_clock) {
+                .Ok(v) => v,
+                .Err(_) => VectorClock.new(),
+            }
+            let b_clock = match VectorClock.decode(c.incoming_clock) {
+                .Ok(v) => v,
+                .Err(_) => VectorClock.new(),
+            }
+            if op_clock.dominates(a_clock) && op_clock.dominates(b_clock) {
+                r.conflict_log[i].resolved = true
+                r.conflict_log[i].resolved_by = op.id.clone()
+            }
+        }
+    }
+}
+
+// Append an operation to the log and indexes, updating the per-key
+// causal frontier and recording conflicts against the maximal
+// operations for the key (not just the current LWW entry, so a
+// concurrent write that already lost to a third write is still
+// recorded). Returns the log position. Caller has validated the op
+// and checked it is not already held.
+priv fn Replica.append_log(mut r: Replica, op: Op) -> u64 {
+    let pos = r.log.len()
+    r.op_index.insert(op.id.clone(), pos)
+    r.log.push(op.clone())
+    r.seen_max.set_max(op.node, op.seq)
+    let op_clock = match VectorClock.decode(op.clock) {
+        .Ok(c) => c,
+        .Err(_) => VectorClock.new(),
+    }
+    let maximals = match r.key_frontier.lookup(op.key.clone()) {
+        .Some(v) => v,
+        .None => Vec.new<u64>(),
+    }
+    let kept = Vec.new<u64>()
+    let dominated = false
+    for mpos in maximals {
+        let m = r.log[mpos].clone()
+        if m.id == op.id { continue }
+        let m_clock = match VectorClock.decode(m.clock) {
+            .Ok(c) => c,
+            .Err(_) => VectorClock.new(),
+        }
+        let rel = op_clock.compare(m_clock)
+        // Causal dominance is only believable with a greater
+        // lamport: a writer that observed m ticks past m.lamport.
+        // A clock claiming m at a lower/equal stamp is an actor
+        // spoof; treat the pair as concurrent so the maximal is
+        // not suppressed and the divergence is still recorded.
+        let supersedes = rel is .After && op.lamport > m.lamport
+        let superseded_by = rel is .Before && m.lamport > op.lamport
+        if supersedes {
+            // m is causally superseded by op; it leaves the frontier.
+            continue
+        }
+        kept.push(mpos)
+        if superseded_by { dominated = true }
+        if !superseded_by && ops_diverge(m, op) {
+            r.record_conflict_pair(m, op)
+        }
+    }
+    // Bound the tracked frontier per key: past 1024 maximals the
+    // new operation is not tracked for conflict detection (LWW
+    // still applies), so concurrent-write floods stay linear-ish
+    // instead of quadratic in maximals x conflicts.
+    if !dominated && kept.len() < max_key_frontier() { kept.push(pos) }
+    r.key_frontier.insert(op.key.clone(), kept)
+    r.mark_resolved_by(op)
+    pos
+}
+
+// The retained GC stamp summary for a key, if any.
+priv fn Replica.gc_stamp(r: Replica, key: str) -> Option<GcStamp> {
+    let pos = r.gc_index.lookup(key.clone())
+    if pos is .None { return .None }
+    .Some(r.gc_stamps[pos ?? 0].clone())
+}
+
+priv fn op_beats_gc(op: Op, gc: GcStamp) -> bool {
+    if op.lamport != gc.lamport { return op.lamport > gc.lamport }
+    if op.node != gc.node { return gc.node < op.node }
+    op.seq > gc.seq
+}
+
+priv fn Replica.remove_gc_stamp(mut r: Replica, key: str) {
+    let pos = r.gc_index.lookup(key.clone())
+    if pos is .None { return }
+    let at = pos ?? 0
+    let out = Vec.new<GcStamp>()
+    let i: u64 = 0
+    loop {
+        if i >= r.gc_stamps.len() { break }
+        if i != at { out.push(r.gc_stamps[i].clone()) }
+        i = i + 1
+    }
+    r.gc_stamps = out
+    r.gc_index = Map.new<str, u64>()
+    let j: u64 = 0
+    loop {
+        if j >= r.gc_stamps.len() { break }
+        r.gc_index.insert(r.gc_stamps[j].key.clone(), j)
+        j = j + 1
     }
 }
 
@@ -513,25 +1299,67 @@ priv fn Replica.try_write(mut r: Replica, kind: OpKind, key: str, value: str, wa
     if value.len() > max_value_bytes() {
         return .Err("operation value too large: ${value.len()} bytes")
     }
+    let effective = r.effective_id()
+    if !is_valid_node_id(effective) {
+        return .Err("bad node id: ${effective}")
+    }
+    if r.epoch <= 1 && is_reserved_epoch_id(r.node) {
+        return .Err("node id is reserved for epoch incarnations: ${r.node}; rotate_epoch() or choose a new node id")
+    }
     if r.seq >= max_op_seq() {
-        return .Err("operation seq exhausted for node ${r.node}; rotate the node id")
+        return .Err("operation seq exhausted for node ${effective}; rotate the epoch")
     }
     if r.lamport >= max_lamport() {
-        return .Err("lamport clock exhausted for node ${r.node}; rotate the node id")
+        return .Err("lamport clock exhausted for node ${effective}; rotate the epoch")
     }
-    if r.seq > r.lamport {
+    if r.seq > r.lamport && r.epoch <= 1 {
         return .Err("replica seq ${r.seq} is ahead of lamport ${r.lamport}; state is inconsistent")
+    }
+    // A local write must actually install. In a consistent replica
+    // the entry / GC summary for the key was observed before minting,
+    // so its lamport is at most the local lamport and the new stamp
+    // wins. A higher stamp means inconsistent (crafted/imported)
+    // state: fail explicitly instead of minting an operation that
+    // peers install while this replica silently keeps the old state.
+    let current_entry = r.entry(key)
+    if current_entry is .Some(_)
+        && (current_entry ?? r.entries[0].clone()).lamport > r.lamport {
+        return .Err("entry for key ${key} is ahead of local lamport; state is inconsistent")
+    }
+    let gc = r.gc_stamp(key)
+    if gc is .Some(_) {
+        let stamp = gc ?? GcStamp { key: "", lamport: 0, node: "", seq: 0, clock: "" }
+        let prospective = Op {
+            id: "${effective}:${r.seq + 1}", node: effective.clone(),
+            seq: r.seq + 1, lamport: r.lamport + 1, kind: kind,
+            key: key.clone(), value: value.clone(), clock: "", wall_ms: wall_ms,
+        }
+        if !op_beats_gc(prospective, stamp) {
+            return .Err("gc summary for key ${key} is ahead of local lamport; state is inconsistent")
+        }
     }
     let seq = r.seq + 1
     let lamport = r.lamport + 1
-    // Causal snapshot: the held frontier, with this node's counter at
-    // the new seq. Operations held ahead of a gap on other nodes are
-    // under-claimed, which can only record a conflict, never hide one.
-    let snapshot = r.clock.clone_clock()
-    snapshot.set_max(r.node, seq)
+    // Causal snapshot: highest seq held per node (seen_max, including
+    // operations ahead of a frontier gap and pruned operations), with
+    // this incarnation's counter at the new seq. The writer has in
+    // fact seen those operations, so claiming them is exact; the
+    // contiguous frontier remains the separate delta-sync clock.
+    // Every claimed count is a held operation's seq, hence at most
+    // that operation's lamport, hence below the new lamport.
+    // The writer's own counter is exactly the new seq, even when
+    // operations under this effective id were received from another
+    // incarnation claiming a higher counter (seen_max): claiming
+    // that higher count would fail validate_op (clock must contain
+    // node=seq) and brick every local write.
+    let snapshot = VectorClock.new()
+    for e in r.seen_max.entries {
+        if e.node != effective { snapshot.set_max(e.node, e.count) }
+    }
+    snapshot.set_max(effective, seq)
     let op = Op {
-        id: "${r.node}:${seq}",
-        node: r.node.clone(),
+        id: "${effective}:${seq}",
+        node: effective.clone(),
         seq: seq,
         lamport: lamport,
         kind: kind,
@@ -546,9 +1374,9 @@ priv fn Replica.try_write(mut r: Replica, kind: OpKind, key: str, value: str, wa
     }
     r.seq = seq
     r.lamport = lamport
-    r.log.push(op.clone())
+    let _ = r.append_log(op.clone())
     r.outbox.push(op.clone())
-    r.advance_frontier(r.node)
+    r.advance_frontier(effective)
     r.install(op)
     .Ok(op)
 }
@@ -621,8 +1449,18 @@ pub fn Replica.delete_at(mut r: Replica, key: str, wall_ms: u64) -> Op {
 }
 
 // Install an operation as the current entry for its key, replacing any
-// previous entry. Callers decide first whether the operation wins.
+// previous entry. Callers decide first whether the operation wins
+// against the current entry; a retained GC stamp summary is enforced
+// here as well, so replaying a compacted delete (or a put that loses
+// to it) during state import cannot resurrect the tombstone or key.
+// Installing an operation that beats the summary retires it.
 priv fn Replica.install(mut r: Replica, op: Op) {
+    let gc = r.gc_stamp(op.key)
+    if gc is .Some(_) {
+        let stamp = gc ?? GcStamp { key: "", lamport: 0, node: "", seq: 0, clock: "" }
+        if !op_beats_gc(op, stamp) { return }
+        r.remove_gc_stamp(op.key)
+    }
     let entry = Entry {
         key: op.key.clone(),
         value: op.value.clone(),
@@ -632,38 +1470,30 @@ priv fn Replica.install(mut r: Replica, op: Op) {
         seq: op.seq,
         clock: op.clock.clone(),
     }
-    let out = Vec.new<Entry>()
-    let found = false
-    for e in r.entries {
-        if e.key == op.key {
-            found = true
-            out.push(entry.clone())
-        } else {
-            out.push(e.clone())
-        }
+    let pos = r.entry_index.lookup(op.key.clone())
+    if pos is .Some(_) {
+        r.entries[pos ?? 0] = entry
+    } else {
+        r.entry_index.insert(op.key.clone(), r.entries.len())
+        r.entries.push(entry)
     }
-    if !found { out.push(entry) }
-    r.entries = out
 }
 
 // ---------- reads ----------
 
 pub fn Replica.entry(r: Replica, key: str) -> Option<Entry> {
-    for e in r.entries {
-        if e.key == key { return .Some(e.clone()) }
-    }
-    .None
+    let pos = r.entry_index.lookup(key.clone())
+    if pos is .None { return .None }
+    .Some(r.entries[pos ?? 0].clone())
 }
 
 // Current live value for a key, or None when absent or tombstoned.
 pub fn Replica.get(r: Replica, key: str) -> Option<str> {
-    for e in r.entries {
-        if e.key == key {
-            if e.deleted { return .None }
-            return .Some(e.value.clone())
-        }
-    }
-    .None
+    let pos = r.entry_index.lookup(key.clone())
+    if pos is .None { return .None }
+    let e = r.entries[pos ?? 0].clone()
+    if e.deleted { return .None }
+    .Some(e.value.clone())
 }
 
 pub fn Replica.contains(r: Replica, key: str) -> bool {
@@ -672,16 +1502,13 @@ pub fn Replica.contains(r: Replica, key: str) -> bool {
 
 // All entries including tombstones, sorted by key.
 pub fn Replica.entries_sorted(r: Replica) -> Vec<Entry> {
-    let keys = Vec.new<str>()
-    for e in r.entries { keys.push(e.key.clone()) }
-    keys.sort()
     let out = Vec.new<Entry>()
-    for key in keys {
-        let found = r.entry(key)
-        if found is .Some(_) {
-            out.push(found ?? r.entries[0].clone())
-        }
-    }
+    for e in r.entries { out.push(e.clone()) }
+    out.sort_by({ x, y =>
+        if x.key < y.key { return .Less }
+        if x.key > y.key { return .Greater }
+        .Equal
+    })
     out
 }
 
@@ -723,11 +1550,143 @@ pub fn Replica.log_ops(r: Replica) -> Vec<Op> {
     out
 }
 
+// True when the operation is held, in the log or pruned under causal
+// stability (pruned ids keep a content digest for fork checks).
 pub fn Replica.has_op(r: Replica, id: str) -> bool {
-    for op in r.log {
-        if op.id == id { return true }
+    if r.op_index.lookup(id.clone()) is .Some(_) { return true }
+    r.pruned_digests.lookup(id.clone()) is .Some(_)
+}
+
+pub fn Replica.pruned_count(r: Replica) -> u64 {
+    let n: u64 = 0
+    for range in r.pruned {
+        n = n + (range.hi - range.lo + 1)
     }
-    false
+    n
+}
+
+// Recorded fork-equivocation evidence (see ForkEvidence).
+pub fn Replica.forks(r: Replica) -> Vec<ForkEvidence> {
+    let out = Vec.new<ForkEvidence>()
+    for f in r.fork_log { out.push(f.clone()) }
+    out
+}
+
+pub fn Replica.fork_count(r: Replica) -> u64 {
+    r.fork_log.len()
+}
+
+// Content digest of a held operation (log or pruned), for fork
+// comparison against a peer's digest without moving the operation.
+pub fn Replica.op_digest_of(r: Replica, id: str) -> Option<str> {
+    let pos = r.op_index.lookup(id.clone())
+    if pos is .Some(_) {
+        return .Some(op_digest(r.log[pos ?? 0].clone()))
+    }
+    r.pruned_digests.lookup(id.clone())
+}
+
+priv fn Replica.record_fork(mut r: Replica, op_id: str, held_digest: str, rejected_digest: str) {
+    for f in r.fork_log {
+        if f.op_id == op_id && f.rejected_digest == rejected_digest {
+            return
+        }
+    }
+    if r.fork_log.len() >= 1024 { return }
+    r.fork_log.push(ForkEvidence {
+        op_id: op_id.clone(),
+        held_digest: held_digest.clone(),
+        rejected_digest: rejected_digest.clone(),
+    })
+}
+
+// Compare held operations against another replica's holdings and
+// record fork evidence for ids held with different content on both
+// sides. Seen ranges alone cannot detect this (both sides claim the
+// same seq), so exchange runs this check explicitly; network
+// transports can do the same with op_digest_of. Returns how many
+// forked ids were found.
+priv fn Replica.note_forks_with(mut r: Replica, other: Replica) -> u64 {
+    let found: u64 = 0
+    for op in r.log {
+        let other_pos = other.op_index.lookup(op.id.clone())
+        if other_pos is .Some(_) {
+            let theirs = other.log[other_pos ?? 0].clone()
+            if !ops_equal(op, theirs) {
+                r.record_fork(op.id, op_digest(op), op_digest(theirs))
+                found = found + 1
+            }
+            continue
+        }
+        let pruned_digest = other.pruned_digests.lookup(op.id.clone())
+        if pruned_digest is .Some(_)
+            && (pruned_digest ?? "") != op_digest(op) {
+            r.record_fork(op.id, op_digest(op), pruned_digest ?? "")
+            found = found + 1
+        }
+    }
+    // Pruned holdings too: both sides may have pruned the forked
+    // id, leaving no log operation to compare.
+    for entry in r.pruned_ops {
+        let other_pos = other.op_index.lookup(entry.id.clone())
+        if other_pos is .Some(_) {
+            let theirs = other.log[other_pos ?? 0].clone()
+            if entry.digest != op_digest(theirs) {
+                r.record_fork(entry.id, entry.digest, op_digest(theirs))
+                found = found + 1
+            }
+            continue
+        }
+        let other_digest = other.pruned_digests.lookup(entry.id.clone())
+        if other_digest is .Some(_) && (other_digest ?? "") != entry.digest {
+            r.record_fork(entry.id, entry.digest, other_digest ?? "")
+            found = found + 1
+        }
+    }
+    found
+}
+
+// How many pruned operations a peer holding `peer_ranges` is
+// missing (and therefore can never receive by delta).
+priv fn Replica.missing_pruned_count(r: Replica, peer_ranges: Vec<SeenRange>) -> u64 {
+    if peer_ranges.len() > max_seen_ranges() {
+        let total: u64 = 0
+        for range in r.pruned { total = total + (range.hi - range.lo + 1) }
+        return total
+    }
+    // Two-pointer walk over merged ranges (like can_serve_delta):
+    // pruned x peer nested scans are quadratic on crafted states
+    // with many single-operation pruned ranges.
+    let peer = merge_ranges(peer_ranges)
+    let pruned = merge_ranges(r.pruned)
+    let missing: u64 = 0
+    let j: u64 = 0
+    for range in pruned {
+        loop {
+            if j >= peer.len() { break }
+            let cand = peer[j].clone()
+            if cand.node < range.node
+                || (cand.node == range.node && cand.hi < range.lo) {
+                j = j + 1
+                continue
+            }
+            break
+        }
+        let covered: u64 = 0
+        let k = j
+        loop {
+            if k >= peer.len() { break }
+            let cand = peer[k].clone()
+            if cand.node != range.node || cand.lo > range.hi { break }
+            let lo = if cand.lo > range.lo { cand.lo } else { range.lo }
+            let hi = if cand.hi < range.hi { cand.hi } else { range.hi }
+            if hi >= lo { covered = covered + (hi - lo + 1) }
+            k = k + 1
+        }
+        let size = range.hi - range.lo + 1
+        if covered < size { missing = missing + (size - covered) }
+    }
+    missing
 }
 
 // Operations past a peer's contiguous frontier: every logged op whose
@@ -737,9 +1696,19 @@ pub fn Replica.has_op(r: Replica, id: str) -> bool {
 // delta round. It may also resend operations the peer holds ahead of
 // its gap; those apply as Duplicate. ops_since_ranges is exact.
 pub fn Replica.ops_since(r: Replica, peer_clock: VectorClock) -> Vec<Op> {
+    // A hand-built peer clock past the entry bound is not a clock
+    // any honest replica encodes; refuse instead of processing it.
+    if peer_clock.entries.len() > max_clock_entries() {
+        return Vec.new<Op>()
+    }
+    let peer = Map.new<str, u64>()
+    for e in peer_clock.entries {
+        let prev = peer.lookup(e.node.clone()) ?? 0
+        if e.count > prev { peer.insert(e.node.clone(), e.count) }
+    }
     let out = Vec.new<Op>()
     for op in r.log {
-        if op.seq > peer_clock.get(op.node) {
+        if op.seq > (peer.lookup(op.node.clone()) ?? 0) {
             out.push(op.clone())
         }
     }
@@ -747,53 +1716,120 @@ pub fn Replica.ops_since(r: Replica, peer_clock: VectorClock) -> Vec<Op> {
 }
 
 // Exact holdings as inclusive per-node seq ranges, sorted by node then
-// range start. A replica holding seq 1,2,5 of a node reports
-// [1,2] and [5,5] while its frontier for the node is 2.
+// range start, including pruned operations. A replica holding seq
+// 1,2,5 of a node reports [1,2] and [5,5] while its frontier for the
+// node is 2. One sort of the held intervals: O(n log n), not the old
+// per-node rescan of the whole log.
 pub fn Replica.seen_ranges(r: Replica) -> Vec<SeenRange> {
-    let nodes = Vec.new<str>()
+    let intervals = Vec.new<SeenRange>()
     for op in r.log {
-        if !nodes.contains(op.node) { nodes.push(op.node.clone()) }
+        intervals.push(SeenRange { node: op.node.clone(), lo: op.seq, hi: op.seq })
     }
-    nodes.sort()
+    for range in r.pruned { intervals.push(range.clone()) }
+    intervals.sort_by({ x, y =>
+        if x.node < y.node { return .Less }
+        if x.node > y.node { return .Greater }
+        if x.lo < y.lo { return .Less }
+        if x.lo > y.lo { return .Greater }
+        .Equal
+    })
     let out = Vec.new<SeenRange>()
-    for node in nodes {
-        let seqs = Vec.new<u64>()
-        for op in r.log {
-            if op.node == node { seqs.push(op.seq) }
+    for range in intervals {
+        if out.is_empty() {
+            out.push(range.clone())
+            continue
         }
-        seqs.sort()
-        let lo: u64 = 0
-        let hi: u64 = 0
-        for seq in seqs {
-            if lo == 0 {
-                lo = seq
-                hi = seq
-            } else if seq == hi + 1 {
-                hi = seq
-            } else if seq > hi + 1 {
-                out.push(SeenRange { node: node.clone(), lo: lo, hi: hi })
-                lo = seq
-                hi = seq
+        let last = out[out.len() - 1].clone()
+        if last.node == range.node
+            && (range.lo <= last.hi
+                || (last.hi < 18446744073709551615 && range.lo == last.hi + 1)) {
+            if range.hi > last.hi {
+                out[out.len() - 1].hi = range.hi
             }
-        }
-        if lo > 0 {
-            out.push(SeenRange { node: node.clone(), lo: lo, hi: hi })
+        } else {
+            out.push(range.clone())
         }
     }
     out
 }
 
+// True when a delta for a peer holding `peer_ranges` can be served
+// from the log alone: no pruned operation is missing at the peer.
+// Pruned operations are causally stable, so every declared member
+// already holds them; a peer that does not (a new or non-member
+// replica) must bootstrap from export_state() instead of a delta.
+pub fn Replica.can_serve_delta(r: Replica, peer_ranges: Vec<SeenRange>) -> bool {
+    if peer_ranges.len() > max_seen_ranges() { return false }
+    // Merge both sides first: a peer reporting adjacent split ranges
+    // ([1,1] and [2,4]) covers a pruned [1,4], and the check is a
+    // linear two-pointer walk instead of pruned x peer quadratic.
+    let peer = merge_ranges(peer_ranges)
+    let pruned = merge_ranges(r.pruned)
+    let j: u64 = 0
+    for range in pruned {
+        loop {
+            if j >= peer.len() { break }
+            let cand = peer[j].clone()
+            if cand.node < range.node
+                || (cand.node == range.node && cand.hi < range.lo) {
+                j = j + 1
+                continue
+            }
+            break
+        }
+        if j >= peer.len() { return false }
+        let cand = peer[j].clone()
+        if cand.node != range.node || cand.lo > range.lo || cand.hi < range.hi {
+            return false
+        }
+    }
+    true
+}
+
 // Operations a peer holding `peer_ranges` does not hold: the exact
 // delta, including operations below a gap and excluding operations
-// the peer already holds ahead of it.
+// the peer already holds ahead of it. Pruned operations are not in
+// the log and cannot be resent; check can_serve_delta first when the
+// peer may not hold them.
 pub fn Replica.ops_since_ranges(r: Replica, peer_ranges: Vec<SeenRange>) -> Vec<Op> {
+    if peer_ranges.len() > max_seen_ranges() {
+        return Vec.new<Op>()
+    }
+    // Merge peer ranges (overlaps/adjacency collapse) and binary
+    // search per operation: a crafted peer range list with many
+    // overlapping ranges cannot force log x ranges work.
+    let merged = merge_ranges(peer_ranges)
+    let by_node = Map.new<str, Vec<SeenRange>>()
+    for range in merged {
+        let list = match by_node.lookup(range.node.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<SeenRange>(),
+        }
+        list.push(range.clone())
+        by_node.insert(range.node.clone(), list)
+    }
     let out = Vec.new<Op>()
     for op in r.log {
         let held = false
-        for range in peer_ranges {
-            if range.node == op.node && op.seq >= range.lo && op.seq <= range.hi {
-                held = true
+        let list = match by_node.lookup(op.node.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<SeenRange>(),
+        }
+        // Last range with lo <= seq is the only one that can hold it.
+        let lo_i: u64 = 0
+        let hi_i = list.len()
+        loop {
+            if lo_i >= hi_i { break }
+            let mid = lo_i + (hi_i - lo_i) / 2
+            if list[mid].lo <= op.seq {
+                lo_i = mid + 1
+            } else {
+                hi_i = mid
             }
+        }
+        if lo_i > 0 {
+            let cand = list[lo_i - 1].clone()
+            if op.seq <= cand.hi { held = true }
         }
         if !held { out.push(op.clone()) }
     }
@@ -828,17 +1864,12 @@ pub fn Replica.take_outbox(mut r: Replica) -> Vec<Op> {
 // skipping any already queued and any that fail validate_op, so a
 // crafted operation cannot enter the outbox through this path either.
 pub fn Replica.requeue_outbox(mut r: Replica, ops: Vec<Op>) {
+    let queued_ids = std.Set.new<str>()
+    for q in r.outbox { let _ = queued_ids.insert(q.id.clone()) }
     let out = Vec.new<Op>()
     for op in ops {
         if validate_op(op) is .Err(_) { continue }
-        let queued = false
-        for q in r.outbox {
-            if q.id == op.id { queued = true }
-        }
-        for q in out {
-            if q.id == op.id { queued = true }
-        }
-        if !queued { out.push(op.clone()) }
+        if queued_ids.insert(op.id.clone()) { out.push(op.clone()) }
     }
     for q in r.outbox { out.push(q.clone()) }
     r.outbox = out
@@ -846,10 +1877,12 @@ pub fn Replica.requeue_outbox(mut r: Replica, ops: Vec<Op>) {
 
 // Acknowledge delivered operations by id; returns how many were removed.
 pub fn Replica.ack_outbox(mut r: Replica, ids: Vec<str>) -> u64 {
+    let acked = std.Set.new<str>()
+    for id in ids { let _ = acked.insert(id.clone()) }
     let out = Vec.new<Op>()
     let removed: u64 = 0
     for op in r.outbox {
-        if ids.contains(op.id) {
+        if acked.contains(op.id) {
             removed = removed + 1
         } else {
             out.push(op.clone())
@@ -867,20 +1900,6 @@ priv fn stamp_wins(op: Op, entry: Entry) -> bool {
     if op.lamport != entry.lamport { return op.lamport > entry.lamport }
     if op.node != entry.node { return entry.node < op.node }
     op.seq > entry.seq
-}
-
-priv fn Replica.record_conflict(mut r: Replica, entry: Entry, op: Op, incoming_won: bool) {
-    r.conflict_log.push(Conflict {
-        key: op.key.clone(),
-        existing_value: entry.value.clone(),
-        existing_deleted: entry.deleted,
-        existing_node: entry.node.clone(),
-        incoming_value: op.value.clone(),
-        incoming_deleted: op.kind is .Delete,
-        incoming_node: op.node.clone(),
-        winner_node: if incoming_won { op.node.clone() } else { entry.node.clone() },
-        lamport: if op.lamport > entry.lamport { op.lamport } else { entry.lamport },
-    })
 }
 
 // Merge one remote (or replayed) operation, with the rejection reason.
@@ -904,34 +1923,153 @@ priv fn Replica.record_conflict(mut r: Replica, entry: Entry, op: Op, incoming_w
 // only over contiguously held operations, and the operation's clock
 // snapshot is never merged into it.
 pub fn Replica.apply_checked(mut r: Replica, op: Op) -> Result<ApplyOutcome, str> {
+    r.apply_checked_bounded(op, true)
+}
+
+// enforce_bounds=false is state-import replay only: stored
+// operations were already accepted live (possibly after catching up
+// past operations since pruned), so re-applying drift/gap bounds
+// from an empty replica would reject legitimate pruned states.
+// validate_op, fork, and duplicate checks still run, and import
+// verifies stored counters/frontier against the replay afterwards.
+priv fn Replica.apply_checked_bounded(mut r: Replica, op: Op, enforce_bounds: bool) -> Result<ApplyOutcome, str> {
     let checked = validate_op(op)
     if checked is .Err(_) {
         return .Err(match checked { .Err(m) => m, .Ok(_) => "invalid operation" })
     }
-    for existing in r.log {
-        if existing.id == op.id {
-            if ops_equal(existing, op) { return .Ok(.Duplicate) }
-            return .Err("operation id ${op.id} already held with different content")
+    let held_pos = r.op_index.lookup(op.id.clone())
+    if held_pos is .Some(_) {
+        let existing = r.log[held_pos ?? 0].clone()
+        if ops_equal(existing, op) { return .Ok(.Duplicate) }
+        r.record_fork(op.id, op_digest(existing), op_digest(op))
+        return .Err("operation id ${op.id} already held with different content")
+    }
+    let pruned_digest = r.pruned_digests.lookup(op.id.clone())
+    if pruned_digest is .Some(_) {
+        if (pruned_digest ?? "") == op_digest(op) { return .Ok(.Duplicate) }
+        r.record_fork(op.id, pruned_digest ?? "", op_digest(op))
+        return .Err("operation id ${op.id} already held (pruned) with different content")
+    }
+    if enforce_bounds && r.membership_guard
+        && op.node != r.effective_id()
+        && !r.members.contains(op.node) {
+        // Closed membership, enforced: a stale (or fresh) operation
+        // from outside the declared set never reaches the log, so
+        // it cannot resurrect a key whose tombstone summary was
+        // pruned under prune_gc_summaries_guarded(). Duplicates and
+        // fork evidence above still resolve first: redelivery of a
+        // held operation is harmless, and equivocation stays
+        // recorded. State-import replay (enforce_bounds=false) is
+        // exempt so historical pre-guard operations still load.
+        // The guard is an author allowlist, not authentication:
+        // pair it with signed batches, or a non-member can simply
+        // claim a member's node id on the unsigned path.
+        return .Err("operation author ${op.node} is not a declared member (closed membership, epoch ${r.membership_epoch})")
+    }
+    if enforce_bounds && op.node != r.effective_id()
+        && r.seen_max.get(op.node) == 0 {
+        // Distinct-author bound: every held author enters the causal
+        // snapshot local writes mint and the frontier clock peers
+        // decode, both capped at max_clock_entries(). Past that,
+        // local writes brick and batch headers stop decoding, so a
+        // new author beyond the bound is rejected (retryable only
+        // by retiring authors / bootstrapping a fresh replica).
+        // Reserve one slot for the local effective id when it has
+        // not written yet. State-import replay bypasses this so
+        // legacy over-bound states still load for inspection.
+        let limit = if r.seen_max.get(r.effective_id()) > 0 {
+            max_clock_entries()
+        } else {
+            max_clock_entries() - 1
+        }
+        if r.seen_max.entries.len() >= limit {
+            return .Err("too many distinct operation authors: ${r.seen_max.entries.len()} (max_clock_entries ${max_clock_entries()})")
         }
     }
-    if op.lamport > r.lamport + max_lamport_drift() {
+    if enforce_bounds && op.lamport > r.lamport + max_lamport_drift() {
         return .Err("operation lamport ${op.lamport} is too far ahead of local lamport ${r.lamport}")
     }
+    // Clock actor spoof: the snapshot claims the writer observed
+    // node=count for other nodes. An honest observer's lamport
+    // exceeds every observed operation's lamport, so a claim on a
+    // held operation stamped at or past this operation's lamport
+    // is forged causal context (it would suppress conflicts and
+    // fake resolution). Claims on operations not held here cannot
+    // be checked this way; mark_resolved_by / append_log apply
+    // the same lamport-consistency rule against held maximals.
+    let claimed_clock = match VectorClock.decode(op.clock) {
+        .Ok(c) => c,
+        .Err(_) => VectorClock.new(),
+    }
+    for e in claimed_clock.entries {
+        if e.node == op.node { continue }
+        let claimed_pos = r.op_index.lookup("${e.node}:${e.count}")
+        if claimed_pos is .Some(_) {
+            let claimed_op = r.log[claimed_pos ?? 0].clone()
+            if claimed_op.lamport >= op.lamport {
+                return .Err("operation clock claims ${e.node}=${e.count} stamped ${claimed_op.lamport} at or past its own lamport ${op.lamport}")
+            }
+        }
+    }
     let frontier = r.clock.get(op.node)
-    if op.seq > frontier + max_seq_gap() {
+    if enforce_bounds && op.seq > frontier + max_seq_gap() {
         return .Err("operation seq ${op.seq} is too far ahead of frontier ${frontier} for node ${op.node}")
     }
-    r.log.push(op.clone())
+    // append_log records conflicts against the per-key causal
+    // frontier (maximal operations), deduplicated by pair identity.
+    let _ = r.append_log(op.clone())
     if op.lamport > r.lamport { r.lamport = op.lamport }
     let op_clock = match VectorClock.decode(op.clock) {
         .Ok(c) => c,
         .Err(_) => VectorClock.new(),
     }
     r.advance_frontier(op.node)
-    if op.node == r.node && op.seq > r.seq { r.seq = op.seq }
+    if op.node == r.effective_id() && op.seq > r.seq { r.seq = op.seq }
 
     let current = r.entry(op.key)
     if current is .None {
+        // No entry: either the key is new, or its tombstone was
+        // garbage-collected and only the stamp summary remains. An
+        // operation that loses to the summary is Stale, never a
+        // resurrection.
+        let gc = r.gc_stamp(op.key)
+        if gc is .Some(_) {
+            let stamp = gc ?? GcStamp { key: "", lamport: 0, node: "", seq: 0, clock: "" }
+            let gc_clock = match VectorClock.decode(stamp.clock) {
+                .Ok(c) => c,
+                .Err(_) => VectorClock.new(),
+            }
+            let gc_op = Op {
+                id: "${stamp.node}:${stamp.seq}",
+                node: stamp.node.clone(),
+                seq: stamp.seq,
+                lamport: stamp.lamport,
+                kind: .Delete,
+                key: op.key.clone(),
+                value: "",
+                clock: stamp.clock.clone(),
+                wall_ms: 0,
+            }
+            // A concurrent divergent operation against a compacted
+            // tombstone is a conflict whether it wins or loses --
+            // the same outcome as against a live tombstone entry --
+            // so compaction timing cannot change the conflict set.
+            let gc_conflict = (op_clock.is_concurrent(gc_clock)
+                || op_clock.compare(gc_clock) is .Equal)
+                && ops_diverge(gc_op, op)
+            if !op_beats_gc(op, stamp) {
+                if gc_conflict {
+                    r.record_conflict_pair(gc_op, op)
+                    return .Ok(.ConflictLost)
+                }
+                return .Ok(.Stale)
+            }
+            if gc_conflict {
+                r.record_conflict_pair(gc_op, op)
+                r.install(op)
+                return .Ok(.ConflictWon)
+            }
+        }
         r.install(op)
         return .Ok(.Applied)
     }
@@ -944,10 +2082,26 @@ pub fn Replica.apply_checked(mut r: Replica, op: Op) -> Result<ApplyOutcome, str
         .Err(_) => VectorClock.new(),
     }
     let concurrent = entry.node != op.node
-        && op_clock.is_concurrent(entry_clock)
+        && (op_clock.is_concurrent(entry_clock)
+            || op_clock.compare(entry_clock) is .Equal
+            || (op_clock.dominates(entry_clock) && op.lamport <= entry.lamport)
+            || (entry_clock.dominates(op_clock) && entry.lamport <= op.lamport))
     let wins = stamp_wins(op, entry)
     if concurrent && diverges {
-        r.record_conflict(entry, op, wins)
+        // append_log already recorded this pair when the entry's
+        // operation is on the causal frontier; recording again is a
+        // deduped no-op, and covers a winner that is not maximal.
+        r.record_conflict_pair(Op {
+            id: "${entry.node}:${entry.seq}",
+            node: entry.node.clone(),
+            seq: entry.seq,
+            lamport: entry.lamport,
+            kind: if entry.deleted { .Delete } else { .Put },
+            key: entry.key.clone(),
+            value: entry.value.clone(),
+            clock: entry.clock.clone(),
+            wall_ms: 0,
+        }, op)
         if wins {
             r.install(op)
             return .Ok(.ConflictWon)
@@ -981,11 +2135,50 @@ pub fn Replica.apply(mut r: Replica, op: Op) -> ApplyOutcome {
 // rejected and change nothing.
 pub fn Replica.apply_batch(mut r: Replica, batch: Batch) -> SyncStats {
     let stats = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 }
-    if !is_valid_node_id(batch.from) || VectorClock.decode(batch.clock) is .Err(_) {
+    let header = VectorClock.decode(batch.clock)
+    // Byte bound on the ENCODED batch, not raw field lengths: JSON
+    // escaping expands quotes/backslashes/control bytes up to 6x,
+    // so a raw-length estimate accepts batches no receiver's
+    // decode_batch byte cap would take. Raw sum is a lower bound
+    // (reject fast, no encoding of a huge hand-built batch); the
+    // 6x estimate is an upper bound (accept fast); only the grey
+    // zone pays for one exact encode, bounded by ~6x the raw cap.
+    let raw_bytes: u64 = 0
+    let est_bytes: u64 = 0
+    if batch.ops.len() <= max_batch_ops() {
+        for op in batch.ops {
+            raw_bytes = raw_bytes + op.value.len() + op.key.len()
+                + op.clock.len() + op.id.len() + 128
+            est_bytes = est_bytes + op_encoded_estimate(op)
+            if raw_bytes > max_batch_bytes() { break }
+        }
+    }
+    let over_bytes = raw_bytes > max_batch_bytes()
+        || (est_bytes > max_batch_bytes()
+            && encode_batch(batch).len() > max_batch_bytes())
+    if batch.ops.len() > max_batch_ops()
+        || over_bytes
+        || !is_valid_node_id(batch.from)
+        || header is .Err(_)
+        || (match header { .Ok(c) => c.encode(), .Err(_) => "" }) != batch.clock {
         stats.rejected = batch.ops.len()
         return stats
     }
+    // The drift bound is measured from the lamport at batch start,
+    // not ratcheted by operations inside the batch: a crafted batch
+    // whose stamps climb by max_lamport_drift() per operation would
+    // otherwise poison the local lamport by ~1.7e10 in one delivery
+    // (16384 operations), defeating the per-operation bound.
+    // Legitimate far-ahead operations are rejected retryably and
+    // accepted on a later delta round once the replica catches up;
+    // chunked deltas advance the ceiling chunk by chunk. Held
+    // operations still go through apply for Duplicate/fork outcomes.
+    let lamport_ceiling = r.lamport + max_lamport_drift()
     for op in batch.ops {
+        if op.lamport > lamport_ceiling && !r.has_op(op.id) {
+            stats.rejected = stats.rejected + 1
+            continue
+        }
         let outcome = r.apply(op)
         if outcome is .Applied { stats.applied = stats.applied + 1 }
         if outcome is .Duplicate { stats.duplicates = stats.duplicates + 1 }
@@ -1003,6 +2196,90 @@ pub fn Replica.apply_batch(mut r: Replica, batch: Batch) -> SyncStats {
     stats
 }
 
+// Deep snapshot of every replica field, for atomic batch rollback.
+priv fn Replica.snapshot_clone(r: Replica) -> Replica {
+    Replica {
+        node: r.node.clone(),
+        epoch: r.epoch,
+        incarnation: r.incarnation.clone(),
+        seq: r.seq,
+        lamport: r.lamport,
+        clock: r.clock.clone_clock(),
+        entries: r.entries.clone(),
+        log: r.log.clone(),
+        outbox: r.outbox.clone(),
+        conflict_log: r.conflict_log.clone(),
+        online: r.online,
+        members: r.members.clone(),
+        membership_epoch: r.membership_epoch,
+        membership_guard: r.membership_guard,
+        conflicts_dropped: r.conflicts_dropped,
+        acks: r.acks.clone(),
+        gc_stamps: r.gc_stamps.clone(),
+        pruned: r.pruned.clone(),
+        pruned_ops: r.pruned_ops.clone(),
+        fork_log: r.fork_log.clone(),
+        pruned_digests: r.pruned_digests.clone(),
+        op_index: r.op_index.clone(),
+        conflict_index: r.conflict_index.clone(),
+        conflict_by_key: r.conflict_by_key.clone(),
+        entry_index: r.entry_index.clone(),
+        gc_index: r.gc_index.clone(),
+        key_frontier: r.key_frontier.clone(),
+        seen_max: r.seen_max.clone_clock(),
+    }
+}
+
+priv fn Replica.restore_from(mut r: Replica, move snapshot: Replica) {
+    r.node = snapshot.node
+    r.epoch = snapshot.epoch
+    r.incarnation = snapshot.incarnation
+    r.seq = snapshot.seq
+    r.lamport = snapshot.lamport
+    r.clock = snapshot.clock
+    r.entries = snapshot.entries
+    r.log = snapshot.log
+    r.outbox = snapshot.outbox
+    r.conflict_log = snapshot.conflict_log
+    r.online = snapshot.online
+    r.members = snapshot.members
+    r.membership_epoch = snapshot.membership_epoch
+    r.membership_guard = snapshot.membership_guard
+    r.conflicts_dropped = snapshot.conflicts_dropped
+    r.acks = snapshot.acks
+    r.gc_stamps = snapshot.gc_stamps
+    r.pruned = snapshot.pruned
+    r.pruned_ops = snapshot.pruned_ops
+    r.fork_log = snapshot.fork_log
+    r.pruned_digests = snapshot.pruned_digests
+    r.op_index = snapshot.op_index
+    r.conflict_index = snapshot.conflict_index
+    r.conflict_by_key = snapshot.conflict_by_key
+    r.entry_index = snapshot.entry_index
+    r.gc_index = snapshot.gc_index
+    r.key_frontier = snapshot.key_frontier
+    r.seen_max = snapshot.seen_max
+}
+
+// All-or-nothing batch apply: if any operation is rejected, no
+// operation in the batch is applied and the replica is restored
+// exactly (fork-equivocation evidence recorded during the attempt
+// is retained -- it is security evidence, not merge state).
+// apply_batch remains the partial-progress path sync normally
+// wants; use this when a batch is one logical unit.
+pub fn Replica.apply_batch_atomic(mut r: Replica, batch: Batch) -> SyncStats {
+    let snapshot = r.snapshot_clone()
+    let stats = r.apply_batch(batch)
+    if stats.rejected > 0 {
+        let evidence = r.fork_log.clone()
+        r.restore_from(move snapshot)
+        for f in evidence {
+            r.record_fork(f.op_id, f.held_digest, f.rejected_digest)
+        }
+    }
+    stats
+}
+
 // One bidirectional sync round between two replicas in the same process:
 // each side sends exactly the operations the other does not hold (by
 // seen ranges, so operations missing below a gap are included and held
@@ -1011,36 +2288,137 @@ pub fn Replica.apply_batch(mut r: Replica, batch: Batch) -> SyncStats {
 // stats are returned. Returns combined stats for both directions.
 // Network transports do the same exchange with make_delta_batch /
 // make_delta_batch_ranges and encode_batch / decode_batch.
+priv fn apply_chunked(mut r: Replica, batch: Batch) -> (SyncStats, Vec<str>) {
+    let total = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 }
+    let rejected_ids = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= batch.ops.len() { break }
+        let chunk = Vec.new<Op>()
+        let j = i
+        loop {
+            if j >= batch.ops.len() || chunk.len() >= max_batch_ops() { break }
+            chunk.push(batch.ops[j].clone())
+            j = j + 1
+        }
+        // Apply per operation so rejected ids are known exactly:
+        // exchange must not ack outbox operations the peer rejected
+        // (fork, drift), or the sender would believe them delivered.
+        let header_clock = VectorClock.decode(batch.clock)
+        let header_ok = is_valid_node_id(batch.from)
+            && header_clock is .Ok(_)
+            && (match header_clock { .Ok(c) => c.encode(), .Err(_) => "" }) == batch.clock
+        // Same batch-start lamport ceiling as apply_batch, per chunk.
+        let lamport_ceiling = r.lamport + max_lamport_drift()
+        for op in chunk {
+            if !header_ok {
+                total.rejected = total.rejected + 1
+                rejected_ids.push(op.id.clone())
+                continue
+            }
+            if op.lamport > lamport_ceiling && !r.has_op(op.id) {
+                total.rejected = total.rejected + 1
+                rejected_ids.push(op.id.clone())
+                continue
+            }
+            let outcome = r.apply(op)
+            if outcome is .Applied { total.applied = total.applied + 1 }
+            if outcome is .Duplicate { total.duplicates = total.duplicates + 1 }
+            if outcome is .Stale { total.stale = total.stale + 1 }
+            if outcome is .Rejected {
+                total.rejected = total.rejected + 1
+                rejected_ids.push(op.id.clone())
+            }
+            if outcome is .ConflictWon {
+                total.applied = total.applied + 1
+                total.conflicts = total.conflicts + 1
+            }
+            if outcome is .ConflictLost {
+                total.stale = total.stale + 1
+                total.conflicts = total.conflicts + 1
+            }
+        }
+        i = j
+    }
+    (total, rejected_ids)
+}
+
 pub fn exchange(mut a: Replica, mut b: Replica) -> SyncStats {
     let total = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 }
     if !a.online || !b.online { return total }
-    let to_b = a.make_delta_batch_ranges(b.seen_ranges())
-    let to_a = b.make_delta_batch_ranges(a.seen_ranges())
-    let sb = b.apply_batch(to_b)
-    let sa = a.apply_batch(to_a)
+    // Fork equivocation is invisible to seen ranges (both sides
+    // claim the same seq with different content, so no delta moves
+    // it): compare overlapping holdings explicitly and record
+    // evidence on both sides. The forked ids count as rejected;
+    // neither side's value changes.
+    let forks_found = a.note_forks_with(b)
+    let _ = b.note_forks_with(a)
+    // Pruned operations a peer does not hold can never move by
+    // delta (membership was changed / log pruned while it was
+    // away): count them rejected so exchange never silently
+    // reports convergence it did not achieve. The peer must
+    // bootstrap from export_state().
+    let missing_b = a.missing_pruned_count(b.seen_ranges())
+    let missing_a = b.missing_pruned_count(a.seen_ranges())
+    let sb = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 }
     let ack_a = Vec.new<str>()
-    for op in to_b.ops {
-        if op.node == a.node { ack_a.push(op.id.clone()) }
+    for batch in a.make_delta_batches_ranges(b.seen_ranges()) {
+        let applied = apply_chunked(mut b, batch)
+        sb.applied = sb.applied + applied.0.applied
+        sb.duplicates = sb.duplicates + applied.0.duplicates
+        sb.stale = sb.stale + applied.0.stale
+        sb.conflicts = sb.conflicts + applied.0.conflicts
+        sb.rejected = sb.rejected + applied.0.rejected
+        for op in batch.ops {
+            if op.node == a.effective_id() && !applied.1.contains(op.id) {
+                ack_a.push(op.id.clone())
+            }
+        }
+    }
+    let sa = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 }
+    let ack_b = Vec.new<str>()
+    for batch in b.make_delta_batches_ranges(a.seen_ranges()) {
+        let applied = apply_chunked(mut a, batch)
+        sa.applied = sa.applied + applied.0.applied
+        sa.duplicates = sa.duplicates + applied.0.duplicates
+        sa.stale = sa.stale + applied.0.stale
+        sa.conflicts = sa.conflicts + applied.0.conflicts
+        sa.rejected = sa.rejected + applied.0.rejected
+        for op in batch.ops {
+            if op.node == b.effective_id() && !applied.1.contains(op.id) {
+                ack_b.push(op.id.clone())
+            }
+        }
     }
     let _ = a.ack_outbox(ack_a)
-    let ack_b = Vec.new<str>()
-    for op in to_a.ops {
-        if op.node == b.node { ack_b.push(op.id.clone()) }
-    }
     let _ = b.ack_outbox(ack_b)
+    // In-process exchange is a trusted ack source: when membership is
+    // declared, each side records the other's post-exchange frontier
+    // as its ack, which is what lets compact_stable() make progress.
+    let _ = a.record_ack(b.effective_id(), b.clock())
+    let _ = b.record_ack(a.effective_id(), a.clock())
     total.applied = sa.applied + sb.applied
     total.duplicates = sa.duplicates + sb.duplicates
     total.stale = sa.stale + sb.stale
     total.conflicts = sa.conflicts + sb.conflicts
-    total.rejected = sa.rejected + sb.rejected
+    total.rejected = sa.rejected + sb.rejected + forks_found
+        + missing_a + missing_b
     total
 }
 
 // ---------- conflicts ----------
 
+// Conflict history sorted by canonical pair id, so the list is
+// identical on replicas that detected the same pairs in different
+// arrival orders (record orientation still reflects first detection).
 pub fn Replica.conflicts(r: Replica) -> Vec<Conflict> {
     let out = Vec.new<Conflict>()
     for c in r.conflict_log { out.push(c.clone()) }
+    out.sort_by({ x, y =>
+        if x.id < y.id { return .Less }
+        if x.id > y.id { return .Greater }
+        .Equal
+    })
     out
 }
 
@@ -1048,48 +2426,748 @@ pub fn Replica.conflict_count(r: Replica) -> u64 {
     r.conflict_log.len()
 }
 
+// Conflicts not yet superseded by a write that saw both sides. The
+// open set is arrival-order independent; the full history may also
+// contain resolved records whose pair was detected before the
+// resolving write arrived.
+pub fn Replica.open_conflicts(r: Replica) -> Vec<Conflict> {
+    let out = Vec.new<Conflict>()
+    for c in r.conflict_log {
+        if !c.resolved { out.push(c.clone()) }
+    }
+    out.sort_by({ x, y =>
+        if x.id < y.id { return .Less }
+        if x.id > y.id { return .Greater }
+        .Equal
+    })
+    out
+}
+
+pub fn Replica.open_conflict_count(r: Replica) -> u64 {
+    let n: u64 = 0
+    for c in r.conflict_log {
+        if !c.resolved { n = n + 1 }
+    }
+    n
+}
+
+// Resolve one conflict by writing the chosen value (None deletes) as
+// a new local operation. The write's causal snapshot covers every
+// held operation, so it dominates both sides and marks the conflict
+// resolved (resolved_by = the new operation id) here and on every
+// replica that applies it. Returns the resolution operation.
+pub fn Replica.resolve_conflict(mut r: Replica, id: str, value: Option<str>) -> Result<Op, str> {
+    let found = false
+    let already_resolved = false
+    let key = ""
+    for c in r.conflict_log {
+        if c.id == id {
+            found = true
+            already_resolved = c.resolved
+            key = c.key.clone()
+        }
+    }
+    if !found { return .Err("unknown conflict id: ${id}") }
+    if already_resolved {
+        // A stale resolution must not clobber writes that landed
+        // after the conflict was resolved.
+        return .Err("conflict already resolved: ${id}")
+    }
+    // The resolver has seen the conflict record, so observing its
+    // lamport is honest; without it a replica whose clock is
+    // behind the conflict (imported record) would mint a
+    // resolution that loses LWW and does not mark resolved.
+    let conflict_lamport: u64 = 0
+    for c in r.conflict_log {
+        if c.id == id { conflict_lamport = c.lamport }
+    }
+    // Failure must be atomic: observing the conflict lamport and
+    // then failing the write (oversized value, ceiling) would
+    // permanently inflate / exhaust the local clock. A conflict at
+    // the lamport ceiling cannot be resolved by minting past it.
+    if conflict_lamport >= max_lamport() {
+        return .Err("conflict lamport ${conflict_lamport} is at the ceiling; cannot mint a resolution")
+    }
+    let saved_lamport = r.lamport
+    if conflict_lamport > r.lamport { r.lamport = conflict_lamport }
+    let written = if value is .Some(_) {
+        r.try_put(key, value ?? "")
+    } else {
+        r.try_delete(key)
+    }
+    if written is .Err(_) { r.lamport = saved_lamport }
+    written
+}
+
+// Drop the recorded conflict history. This is an application-level
+// acknowledgement, not a resolution: it writes no operation, so
+// peers keep their own records, and a redelivered pair operation is
+// a Duplicate and does not re-record. Prefer resolve_conflict when
+// the resolution itself must propagate.
 pub fn Replica.clear_conflicts(mut r: Replica) {
     r.conflict_log = Vec.new<Conflict>()
+    r.conflict_index = Map.new<str, u64>()
+    r.conflict_by_key = Map.new<str, Vec<u64>>()
 }
 
 // ---------- batches ----------
 
 // Batch of queued outbox operations (not drained; ack after delivery).
 pub fn Replica.make_batch(r: Replica) -> Batch {
-    Batch { from: r.node.clone(), clock: r.clock.encode(), ops: r.pending_ops() }
+    Batch { from: r.effective_id(), clock: r.clock.encode(), ops: r.pending_ops() }
+}
+
+// Outbox operations chunked within count and byte bounds; use
+// this instead of make_batch when the outbox may be large.
+pub fn Replica.make_batches(r: Replica) -> Vec<Batch> {
+    r.chunk_batches(r.pending_ops())
 }
 
 // Batch of every logged operation past the peer's contiguous
 // frontier. Includes operations missing below a gap; may resend
 // operations the peer holds ahead of the gap (Duplicate on apply).
+// A delta larger than max_batch_ops() must be sent with
+// make_delta_batches instead: receivers reject oversized batches
+// whole.
 pub fn Replica.make_delta_batch(r: Replica, peer_clock: VectorClock) -> Batch {
-    Batch { from: r.node.clone(), clock: r.clock.encode(), ops: r.ops_since(peer_clock) }
+    Batch { from: r.effective_id(), clock: r.clock.encode(), ops: r.ops_since(peer_clock) }
 }
 
 // Batch of exactly the logged operations the peer does not hold, by
-// its seen ranges.
+// its seen ranges. Same size caveat as make_delta_batch.
 pub fn Replica.make_delta_batch_ranges(r: Replica, peer_ranges: Vec<SeenRange>) -> Batch {
-    Batch { from: r.node.clone(), clock: r.clock.encode(), ops: r.ops_since_ranges(peer_ranges) }
+    Batch { from: r.effective_id(), clock: r.clock.encode(), ops: r.ops_since_ranges(peer_ranges) }
 }
 
-// ---------- tombstone compaction ----------
+// Upper-bound estimate of one operation's JSON encoding: string
+// fields can expand up to 6x under \u00XX escaping.
+priv fn op_encoded_estimate(op: Op) -> u64 {
+    6 * (op.value.len() + op.key.len() + op.clock.len()
+        + op.id.len() + op.node.len()) + 256
+}
 
-// Drop tombstones stamped at or before `before_lamport`. Only safe once
-// every replica that might still send older operations has synced past
-// that point; dropping earlier lets a late older put resurrect the key.
-// Returns how many tombstones were dropped. The operation log is kept.
+priv fn Replica.chunk_batches(r: Replica, ops: Vec<Op>) -> Vec<Batch> {
+    let out = Vec.new<Batch>()
+    let i: u64 = 0
+    loop {
+        if i >= ops.len() { break }
+        let chunk = Vec.new<Op>()
+        let chunk_bytes: u64 = 0
+        let j = i
+        loop {
+            if j >= ops.len() || chunk.len() >= max_batch_ops() { break }
+            let est = op_encoded_estimate(ops[j])
+            if !chunk.is_empty() && chunk_bytes + est > max_batch_bytes() {
+                break
+            }
+            chunk.push(ops[j].clone())
+            chunk_bytes = chunk_bytes + est
+            j = j + 1
+        }
+        out.push(Batch {
+            from: r.effective_id(),
+            clock: r.clock.encode(),
+            ops: chunk,
+        })
+        i = j
+    }
+    if out.is_empty() {
+        out.push(Batch {
+            from: r.effective_id(),
+            clock: r.clock.encode(),
+            ops: Vec.new<Op>(),
+        })
+    }
+    out
+}
+
+// Frontier delta chunked into batches of at most max_batch_ops().
+pub fn Replica.make_delta_batches(r: Replica, peer_clock: VectorClock) -> Vec<Batch> {
+    r.chunk_batches(r.ops_since(peer_clock))
+}
+
+// Exact ranges delta chunked into batches of at most max_batch_ops().
+pub fn Replica.make_delta_batches_ranges(r: Replica, peer_ranges: Vec<SeenRange>) -> Vec<Batch> {
+    r.chunk_batches(r.ops_since_ranges(peer_ranges))
+}
+
+// ---------- membership, acks, causal-stability GC ----------
+
+// Declare the closed membership (effective node ids) whose ack
+// frontiers gate garbage collection. The local effective id is added
+// if missing. Re-declaring replaces the set: retiring a member is
+// how a permanently-offline replica stops blocking GC, and is only
+// safe when that member will never send again (or everything it
+// created is already received here), because summary pruning assumes
+// no sender outside the declared set. Acks from non-members are
+// dropped on re-declaration.
+pub fn Replica.declare_members(mut r: Replica, nodes: Vec<str>) -> Result<bool, str> {
+    if nodes.len() > max_members() {
+        return .Err("too many members: ${nodes.len()}")
+    }
+    let out = Vec.new<str>()
+    let seen = std.Set.new<str>()
+    for node in nodes {
+        if !is_valid_node_id(node) {
+            return .Err("bad member node id: ${node}")
+        }
+        if seen.insert(node.clone()) { out.push(node.clone()) }
+    }
+    let effective = r.effective_id()
+    if !is_valid_node_id(effective) {
+        return .Err("bad node id: ${effective}")
+    }
+    if seen.insert(effective.clone()) { out.push(effective) }
+    // Membership epoch: bump only when the set actually changes,
+    // so re-declaring the same set (any order) is not a new
+    // generation and does not invalidate acks or the guard.
+    let changed = out.len() != r.members.len()
+    if !changed {
+        for node in out {
+            if !r.members.contains(node) { changed = true }
+        }
+    }
+    if changed {
+        if r.membership_epoch >= max_lamport() {
+            return .Err("membership epoch exhausted")
+        }
+        r.membership_epoch = r.membership_epoch + 1
+    }
+    r.members = out
+    let kept_acks = Vec.new<Ack>()
+    for ack in r.acks {
+        if seen.contains(ack.node) { kept_acks.push(ack.clone()) }
+    }
+    r.acks = kept_acks
+    .Ok(true)
+}
+
+// Declare membership and enable the closed-membership guard
+// atomically: from this call on, live apply() rejects operations
+// authored outside the declared set. This is the enforceable form
+// of the assumption prune_gc_summaries() documents -- after a
+// summary is pruned, a stale non-member put is rejected instead
+// of resurrecting the key. Pair with signed batches for
+// authentication; the guard alone trusts the claimed author id.
+pub fn Replica.declare_members_closed(mut r: Replica, nodes: Vec<str>) -> Result<bool, str> {
+    let declared = r.declare_members(nodes)
+    if declared is .Err(_) {
+        return .Err(match declared { .Err(m) => m, .Ok(_) => "bad members" })
+    }
+    r.membership_guard = true
+    .Ok(true)
+}
+
+// Enable or disable the closed-membership guard. Enabling requires
+// declared membership. Disabling is explicit and re-opens the
+// resurrection window for any pruned GC summary: only do it when
+// non-member operations are authenticated some other way, or the
+// membership is genuinely opening.
+pub fn Replica.set_membership_guard(mut r: Replica, enabled: bool) -> Result<bool, str> {
+    if enabled && r.members.is_empty() {
+        return .Err("membership not declared; closed-membership guard cannot be enabled")
+    }
+    r.membership_guard = enabled
+    .Ok(true)
+}
+
+pub fn Replica.membership_epoch(r: Replica) -> u64 {
+    r.membership_epoch
+}
+
+pub fn Replica.membership_guard_enabled(r: Replica) -> bool {
+    r.membership_guard
+}
+
+// Conflict recording attempts dropped at the max_conflicts()
+// cap, and whether
+// the log is currently at that cap. Convergence is unaffected by
+// the cap; these exist so the history loss is never silent.
+pub fn Replica.conflicts_dropped(r: Replica) -> u64 {
+    r.conflicts_dropped
+}
+
+pub fn Replica.conflict_log_full(r: Replica) -> bool {
+    r.conflict_log.len() >= max_conflicts()
+}
+
+pub fn Replica.members(r: Replica) -> Vec<str> {
+    let out = Vec.new<str>()
+    for node in r.members { out.push(node.clone()) }
+    out
+}
+
+pub fn Replica.acks(r: Replica) -> Vec<Ack> {
+    let out = Vec.new<Ack>()
+    for ack in r.acks { out.push(ack.clone()) }
+    out
+}
+
+// Record a member's ack frontier. Acks merge monotonically (element-
+// wise maximum), so a stale or replayed ack never moves stability
+// backwards. The caller must authenticate the source: use
+// apply_signed_batch (verified signer) or exchange (in-process), or
+// an equivalently trusted channel. An unsigned batch header clock is
+// never recorded as an ack.
+pub fn Replica.record_ack(mut r: Replica, node: str, clock: VectorClock) -> Result<bool, str> {
+    if !is_valid_node_id(node) {
+        return .Err("bad ack node id: ${node}")
+    }
+    if node == r.effective_id() {
+        // Self stability is the local frontier by definition. A
+        // recorded self-ack (forged, replayed, or from a clone
+        // sharing this effective id) must never inflate the stable
+        // frontier past operations actually held here.
+        return .Err("ack for own effective id is not recorded: ${node}")
+    }
+    if r.members.is_empty() {
+        // An ack recorded before membership is declared would
+        // silently become GC-trusted when the node is declared
+        // later, although it was never vetted as a member ack.
+        return .Err("membership not declared; ack not recorded for: ${node}")
+    }
+    if !r.members.contains(node) {
+        return .Err("ack from non-member: ${node}")
+    }
+    if clock.entries.len() > max_clock_entries() {
+        return .Err("ack clock has too many entries")
+    }
+    for e in clock.entries {
+        if !is_valid_node_id(e.node) || e.count > max_clock_count() {
+            return .Err("bad ack clock entry: ${e.node}=${e.count}")
+        }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= r.acks.len() { break }
+        if r.acks[i].node == node {
+            let merged = match VectorClock.decode(r.acks[i].clock) {
+                .Ok(c) => c,
+                .Err(_) => VectorClock.new(),
+            }
+            merged.merge(clock)
+            r.acks[i].clock = merged.encode()
+            return .Ok(true)
+        }
+        i = i + 1
+    }
+    if r.acks.len() >= max_members() {
+        return .Err("too many ack sources: ${r.acks.len()}")
+    }
+    r.acks.push(Ack { node: node.clone(), clock: clock.encode() })
+    .Ok(true)
+}
+
+priv fn Replica.ack_clock(r: Replica, node: str) -> VectorClock {
+    let out = VectorClock.new()
+    if node == r.effective_id() {
+        // Exactly the local frontier; any recorded ack naming self
+        // (restored state, clone exchange) is ignored.
+        out.merge(r.clock)
+        return out
+    }
+    for ack in r.acks {
+        if ack.node == node {
+            let decoded = match VectorClock.decode(ack.clock) {
+                .Ok(c) => c,
+                .Err(_) => VectorClock.new(),
+            }
+            out.merge(decoded)
+        }
+    }
+    out
+}
+
+// The causal-stability frontier: element-wise minimum of every
+// declared member's ack frontier (the local frontier for self). An
+// operation dominated by this clock has been seen by every member.
+// Empty when membership is undeclared: nothing is proven stable.
+pub fn Replica.stable_frontier(r: Replica) -> VectorClock {
+    let out = VectorClock.new()
+    if r.members.is_empty() { return out }
+    // Per-member counter maps: ack.get() is a linear scan, so
+    // nodes x members x entries is cubic on crafted ack clocks
+    // (1024 members x 1024 entries each).
+    let ack_maps = Vec.new<Map<str, u64>>()
+    let nodes = Vec.new<str>()
+    let seen_nodes = std.Set.new<str>()
+    for member in r.members {
+        let ack = r.ack_clock(member)
+        let map = Map.new<str, u64>()
+        for e in ack.entries {
+            let prev = map.lookup(e.node.clone()) ?? 0
+            if e.count > prev { map.insert(e.node.clone(), e.count) }
+            if seen_nodes.insert(e.node.clone()) { nodes.push(e.node.clone()) }
+        }
+        ack_maps.push(map)
+    }
+    // Counters are the minimum across members, so a node any member
+    // has not acked contributes nothing.
+    for node in nodes {
+        let min_count = max_clock_count()
+        for map in ack_maps {
+            let count = map.lookup(node.clone()) ?? 0
+            if count < min_count { min_count = count }
+        }
+        if min_count > 0 { out.set_max(node, min_count) }
+    }
+    out
+}
+
+pub fn Replica.gc_stamp_count(r: Replica) -> u64 {
+    r.gc_stamps.len()
+}
+
+pub fn Replica.gc_stamps(r: Replica) -> Vec<GcStamp> {
+    let out = Vec.new<GcStamp>()
+    for stamp in r.gc_stamps { out.push(stamp.clone()) }
+    out
+}
+
+priv fn Replica.add_gc_stamp(mut r: Replica, entry: Entry) {
+    let existing = r.gc_stamp(entry.key)
+    if existing is .Some(_) {
+        let stamp = existing ?? GcStamp { key: "", lamport: 0, node: "", seq: 0, clock: "" }
+        let as_op = Op {
+            id: "${entry.node}:${entry.seq}",
+            node: entry.node.clone(),
+            seq: entry.seq,
+            lamport: entry.lamport,
+            kind: .Delete,
+            key: entry.key.clone(),
+            value: "",
+            clock: entry.clock.clone(),
+            wall_ms: 0,
+        }
+        if !op_beats_gc(as_op, stamp) { return }
+        r.remove_gc_stamp(entry.key)
+    }
+    r.gc_index.insert(entry.key.clone(), r.gc_stamps.len())
+    r.gc_stamps.push(GcStamp {
+        key: entry.key.clone(),
+        lamport: entry.lamport,
+        node: entry.node.clone(),
+        seq: entry.seq,
+        clock: entry.clock.clone(),
+    })
+}
+
+priv fn Replica.rebuild_entry_index(mut r: Replica) {
+    r.entry_index = Map.new<str, u64>()
+    let i: u64 = 0
+    loop {
+        if i >= r.entries.len() { break }
+        r.entry_index.insert(r.entries[i].key.clone(), i)
+        i = i + 1
+    }
+}
+
+// Drop tombstones stamped at or before `before_lamport`, retaining a
+// stamp summary per key. Unlike the original compaction, dropping
+// early can no longer resurrect the key: a late older put loses to
+// the retained summary and is Stale. Summaries are persisted in the
+// state export and pruned by compact_stable() once causal stability
+// proves them unnecessary. Returns how many tombstones were dropped.
+// The operation log is kept; see prune_log_stable().
 pub fn Replica.compact_tombstones(mut r: Replica, before_lamport: u64) -> u64 {
     let out = Vec.new<Entry>()
     let dropped: u64 = 0
     for e in r.entries {
         if e.deleted && e.lamport <= before_lamport {
+            r.add_gc_stamp(e)
             dropped = dropped + 1
         } else {
             out.push(e.clone())
         }
     }
     r.entries = out
+    r.rebuild_entry_index()
     dropped
+}
+
+// Causal-stability garbage collection. Drops tombstones dominated
+// by stable_frontier() (every declared member has acked seeing the
+// delete), retaining stamp summaries unconditionally: a forged
+// ack, a Byzantine member, or an outsider minting a stale-stamped
+// put under a fresh id cannot resurrect the key. Summary pruning
+// is the separate explicit prune_gc_summaries().
+// A member that has not acked blocks the tombstone drop (measured
+// no-op, not an error); undeclared membership is an error, because
+// stability is unproven. Returns how many tombstone entries were
+// dropped.
+priv fn stamp_as_op(stamp: GcStamp) -> Op {
+    Op {
+        id: "${stamp.node}:${stamp.seq}",
+        node: stamp.node.clone(),
+        seq: stamp.seq,
+        lamport: stamp.lamport,
+        kind: .Delete,
+        key: stamp.key.clone(),
+        value: "",
+        clock: stamp.clock.clone(),
+        wall_ms: 0,
+    }
+}
+
+pub fn Replica.compact_stable(mut r: Replica) -> Result<u64, str> {
+    if r.members.is_empty() {
+        return .Err("membership not declared; causal stability is unproven")
+    }
+    let stable = r.stable_frontier()
+    let out = Vec.new<Entry>()
+    let dropped: u64 = 0
+    for e in r.entries {
+        if e.deleted && stable.get(e.node) >= e.seq {
+            r.add_gc_stamp(e)
+            dropped = dropped + 1
+        } else {
+            out.push(e.clone())
+        }
+    }
+    r.entries = out
+    r.rebuild_entry_index()
+    // Stamp summaries are RETAINED here, unconditionally. Pruning
+    // one is only safe under honest closed membership: a Byzantine
+    // member (or any outsider, since apply() is not a write ACL)
+    // can mint a brand-new operation id carrying a stale stamp
+    // after any proof operation, and with the summary gone that
+    // put resurrects the deleted key. No ack/proof condition can
+    // distinguish that from a legitimate late write, so summary
+    // pruning is the explicit, opt-in prune_gc_summaries() below.
+    .Ok(dropped)
+}
+
+// Explicitly prune retained GC stamp summaries under causal
+// stability, returning how many were pruned. ONLY safe when
+// membership is closed AND every member is honest AND no
+// non-member operation can reach apply(): after pruning, a
+// stale-stamped put under a fresh operation id resurrects the
+// key, and nothing here can tell it from a legitimate write.
+// Even then, pruning needs proof, not just acks. An ack is a claim:
+// a member (or a forged/replayed ack in its name) can claim the
+    // delete was seen while understating its own counter, hiding a
+// concurrent older put that would resurrect the key once the
+// summary is gone. So a summary is pruned only when every other
+// member has a held operation whose clock dominates the delete
+// at a greater lamport (that member demonstrably wrote after
+// seeing it; all its later writes dominate it too) and every
+// earlier operation of that member is already held here
+// (frontier at least proof seq - 1, so no hidden concurrent
+// put can still be in flight).
+pub fn Replica.prune_gc_summaries(mut r: Replica) -> Result<u64, str> {
+    if r.members.is_empty() {
+        return .Err("membership not declared; causal stability is unproven")
+    }
+    let stable = r.stable_frontier()
+    // Group held operations by member once, decoding each clock
+    // once: stamps x members x whole-log rescans (with a clock
+    // decode per candidate) are cubic on crafted states.
+    let member_set = std.Set.new<str>()
+    for member in r.members { let _ = member_set.insert(member.clone()) }
+    let proof_by_member = Map.new<str, Vec<Op>>()
+    let proof_clocks = Map.new<str, VectorClock>()
+    for op in r.log {
+        if op.node == r.effective_id() || !member_set.contains(op.node) {
+            continue
+        }
+        let list = match proof_by_member.lookup(op.node.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<Op>(),
+        }
+        list.push(op.clone())
+        proof_by_member.insert(op.node.clone(), list)
+        let decoded_clock = match VectorClock.decode(op.clock) {
+            .Ok(c) => c,
+            .Err(_) => VectorClock.new(),
+        }
+        proof_clocks.insert(op.id.clone(), move decoded_clock)
+    }
+    let kept = Vec.new<GcStamp>()
+    let pruned_summaries: u64 = 0
+    for stamp in r.gc_stamps {
+        let prunable = stable.get(stamp.node) >= stamp.seq
+        if prunable {
+            let stamp_clock = match VectorClock.decode(stamp.clock) {
+                .Ok(c) => c,
+                .Err(_) => VectorClock.new(),
+            }
+            for member in r.members {
+                if member == r.effective_id() { continue }
+                // Any held proof operation counts, not just the
+                // member's latest seq: a later non-dominating
+                // operation already held here is not hidden, and
+                // must not poison an otherwise valid proof.
+                let proven = false
+                let candidates = match proof_by_member.lookup(member.clone()) {
+                    .Some(v) => v,
+                    .None => Vec.new<Op>(),
+                }
+                for op in candidates {
+                    if op.lamport <= stamp.lamport { continue }
+                    if r.clock.get(member) + 1 < op.seq { continue }
+                    let op_clock = match proof_clocks.lookup(op.id.clone()) {
+                        .Some(c) => c,
+                        .None => VectorClock.new(),
+                    }
+                    if op_clock.dominates(stamp_clock) {
+                        proven = true
+                        break
+                    }
+                }
+                if !proven { prunable = false }
+            }
+        }
+        if prunable {
+            pruned_summaries = pruned_summaries + 1
+        } else {
+            kept.push(stamp.clone())
+        }
+    }
+    r.gc_stamps = kept
+    r.gc_index = Map.new<str, u64>()
+    let i: u64 = 0
+    loop {
+        if i >= r.gc_stamps.len() { break }
+        r.gc_index.insert(r.gc_stamps[i].key.clone(), i)
+        i = i + 1
+    }
+    .Ok(pruned_summaries)
+}
+
+// prune_gc_summaries() with its safety assumption enforced: the
+// closed-membership guard must be on, so no non-member operation
+// can reach apply() and resurrect a pruned key. A Byzantine
+// *member* minting a stale stamp under a fresh id is still only
+// excluded by the honest-member proof condition inside
+// prune_gc_summaries() plus signed batches binding authorship --
+// a member who can write can always write a newer put anyway.
+// Prefer this over the legacy opt-in prune_gc_summaries().
+pub fn Replica.prune_gc_summaries_guarded(mut r: Replica) -> Result<u64, str> {
+    if !r.membership_guard {
+        return .Err("closed-membership guard is off; declare_members_closed() first so a stale non-member put cannot resurrect a pruned key")
+    }
+    r.prune_gc_summaries()
+}
+
+// Prune log operations dominated by the causal-stability frontier:
+// every declared member already holds them, so no member delta needs
+// them again. Retained regardless: the current winner operation per
+// key (entries stay derivable by replay), outbox operations, and an
+// operation at the global lamport maximum (the lamport counter stays
+// derivable on import). Pruned ids keep a content digest, so
+// redelivery is Duplicate and a forked redelivery is rejected; the
+// frontier and seen ranges are unchanged. A peer that does not hold
+// pruned operations (new/non-member) must bootstrap from
+// export_state(); can_serve_delta() checks. A future operation
+// concurrent with a pruned maximal operation records no conflict
+// against it: under closed membership every member had seen the
+// pruned operation before acking, so member writes are causally
+// after it, not concurrent. Returns how many operations were pruned.
+pub fn Replica.prune_log_stable(mut r: Replica) -> Result<u64, str> {
+    if r.members.is_empty() {
+        return .Err("membership not declared; causal stability is unproven")
+    }
+    let stable = r.stable_frontier()
+    let winners = std.Set.new<str>()
+    for e in r.entries {
+        let _ = winners.insert("${e.node}:${e.seq}")
+    }
+    let queued = std.Set.new<str>()
+    for op in r.outbox { let _ = queued.insert(op.id.clone()) }
+    let kept = Vec.new<Op>()
+    let intervals = Vec.new<SeenRange>()
+    for range in r.pruned { intervals.push(range.clone()) }
+    let pruned_now: u64 = 0
+    for op in r.log {
+        let dominated = stable.get(op.node) >= op.seq
+        if dominated && !winners.contains(op.id) && !queued.contains(op.id)
+            && op.lamport < r.lamport {
+            let digest = op_digest(op)
+            r.pruned_digests.insert(op.id.clone(), digest.clone())
+            r.pruned_ops.push(PrunedOp { id: op.id.clone(), digest: digest })
+            intervals.push(SeenRange { node: op.node.clone(), lo: op.seq, hi: op.seq })
+            pruned_now = pruned_now + 1
+        } else {
+            kept.push(op.clone())
+        }
+    }
+    if pruned_now == 0 { return .Ok(0) }
+    r.log = kept
+    r.pruned = merge_ranges(intervals)
+    r.rebuild_log_indexes()
+    .Ok(pruned_now)
+}
+
+priv fn merge_ranges(intervals: Vec<SeenRange>) -> Vec<SeenRange> {
+    let sorted = Vec.new<SeenRange>()
+    for range in intervals { sorted.push(range.clone()) }
+    sorted.sort_by({ x, y =>
+        if x.node < y.node { return .Less }
+        if x.node > y.node { return .Greater }
+        if x.lo < y.lo { return .Less }
+        if x.lo > y.lo { return .Greater }
+        .Equal
+    })
+    let out = Vec.new<SeenRange>()
+    for range in sorted {
+        if out.is_empty() {
+            out.push(range.clone())
+            continue
+        }
+        let last = out[out.len() - 1].clone()
+        if last.node == range.node
+            && (range.lo <= last.hi
+                || (last.hi < 18446744073709551615 && range.lo == last.hi + 1)) {
+            if range.hi > last.hi { out[out.len() - 1].hi = range.hi }
+        } else {
+            out.push(range.clone())
+        }
+    }
+    out
+}
+
+// Rebuild op_index and the per-key causal frontier from the current
+// log, without recording conflicts (used after pruning and import).
+priv fn Replica.rebuild_log_indexes(mut r: Replica) {
+    r.op_index = Map.new<str, u64>()
+    r.key_frontier = Map.new<str, Vec<u64>>()
+    let i: u64 = 0
+    loop {
+        if i >= r.log.len() { break }
+        let op = r.log[i].clone()
+        r.op_index.insert(op.id.clone(), i)
+        let op_clock = match VectorClock.decode(op.clock) {
+            .Ok(c) => c,
+            .Err(_) => VectorClock.new(),
+        }
+        let maximals = match r.key_frontier.lookup(op.key.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<u64>(),
+        }
+        let kept = Vec.new<u64>()
+        let dominated = false
+        for mpos in maximals {
+            let m = r.log[mpos].clone()
+            let m_clock = match VectorClock.decode(m.clock) {
+                .Ok(c) => c,
+                .Err(_) => VectorClock.new(),
+            }
+            let rel = op_clock.compare(m_clock)
+            // Same lamport-consistency guard as append_log: a clock
+            // claiming dominance at a lower/equal stamp is an actor
+            // spoof and must not suppress the maximal here either --
+            // otherwise prune/import rebuild silently drops conflict
+            // detection the live path would have kept.
+            let supersedes = rel is .After && op.lamport > m.lamport
+            let superseded_by = rel is .Before && m.lamport > op.lamport
+            if supersedes { continue }
+            kept.push(mpos)
+            if superseded_by { dominated = true }
+        }
+        if !dominated && kept.len() < max_key_frontier() { kept.push(i) }
+        r.key_frontier.insert(op.key.clone(), kept)
+        i = i + 1
+    }
 }
 
 // ---------- JSON wire format ----------
@@ -1115,8 +3193,22 @@ priv struct BatchWire {
     ops: Vec<OpWire>,
 }
 
+// Signed batch envelope: the batch JSON is carried as a string so the
+// signature covers exactly the bytes the receiver will decode, with
+// no canonicalization step to disagree about.
 @derive(std.Json)
-priv struct ConflictWire {
+priv struct SignedBatchWire {
+    v: u64,
+    signer: str,
+    public_key: str,
+    signature: str,
+    batch: str,
+}
+
+// v1 conflict record (pre-identity exports); imported by synthesizing
+// the identity fields that can be derived.
+@derive(std.Json)
+priv struct ConflictWireV1 {
     key: str,
     existing_value: str,
     existing_deleted: bool,
@@ -1129,7 +3221,68 @@ priv struct ConflictWire {
 }
 
 @derive(std.Json)
-priv struct StateWire {
+priv struct ConflictWire {
+    id: str,
+    key: str,
+    existing_value: str,
+    existing_deleted: bool,
+    existing_node: str,
+    existing_op_id: str,
+    existing_seq: u64,
+    existing_lamport: u64,
+    existing_clock: str,
+    incoming_value: str,
+    incoming_deleted: bool,
+    incoming_node: str,
+    incoming_op_id: str,
+    incoming_seq: u64,
+    incoming_lamport: u64,
+    incoming_clock: str,
+    winner_node: str,
+    winner_op_id: str,
+    lamport: u64,
+    resolved: bool,
+    resolved_by: str,
+}
+
+@derive(std.Json)
+priv struct GcStampWire {
+    key: str,
+    lamport: u64,
+    node: str,
+    seq: u64,
+    clock: str,
+}
+
+@derive(std.Json)
+priv struct AckWire {
+    node: str,
+    clock: str,
+}
+
+@derive(std.Json)
+priv struct RangeWire {
+    node: str,
+    lo: u64,
+    hi: u64,
+}
+
+@derive(std.Json)
+priv struct PrunedWire {
+    id: str,
+    digest: str,
+}
+
+@derive(std.Json)
+priv struct ForkWire {
+    op_id: str,
+    held_digest: str,
+    rejected_digest: str,
+}
+
+// v1 state (no checksum, no GC/membership/epoch); still importable.
+@derive(std.Json)
+priv struct StateWireV1 {
     v: u64,
     node: str,
     seq: u64,
@@ -1138,7 +3291,96 @@ priv struct StateWire {
     online: bool,
     ops: Vec<OpWire>,
     outbox_ids: Vec<str>,
+    conflicts: Vec<ConflictWireV1>,
+}
+
+// v2 state payload (import only). Carried inside
+// StateEnvelopeWire as a string so the checksum covers exactly
+// the payload bytes.
+@derive(std.Json)
+priv struct StateWireV2 {
+    v: u64,
+    node: str,
+    epoch: u64,
+    seq: u64,
+    lamport: u64,
+    clock: str,
+    online: bool,
+    ops: Vec<OpWire>,
+    outbox_ids: Vec<str>,
     conflicts: Vec<ConflictWire>,
+    members: Vec<str>,
+    acks: Vec<AckWire>,
+    gc_stamps: Vec<GcStampWire>,
+    pruned_ranges: Vec<RangeWire>,
+    pruned: Vec<PrunedWire>,
+}
+
+// v3 state payload (import only): v2 plus fork evidence and the
+// entropy incarnation id.
+@derive(std.Json)
+priv struct StateWireV3 {
+    v: u64,
+    node: str,
+    epoch: u64,
+    incarnation: str,
+    seq: u64,
+    lamport: u64,
+    clock: str,
+    online: bool,
+    ops: Vec<OpWire>,
+    outbox_ids: Vec<str>,
+    conflicts: Vec<ConflictWire>,
+    members: Vec<str>,
+    acks: Vec<AckWire>,
+    gc_stamps: Vec<GcStampWire>,
+    pruned_ranges: Vec<RangeWire>,
+    pruned: Vec<PrunedWire>,
+    forks: Vec<ForkWire>,
+}
+
+// v4 state payload: v3 plus membership epoch, the
+// closed-membership guard flag, and the dropped-conflict count,
+// so none of them silently resets across a restart (a guard that
+// turned itself off on load would re-open the resurrection
+// window it was enabled to close). Older binaries reject v4
+// payloads instead of silently dropping the new fields; v3/v2/v1
+// payloads still import with guard off and epoch 0.
+@derive(std.Json)
+priv struct StateWire {
+    v: u64,
+    node: str,
+    epoch: u64,
+    incarnation: str,
+    seq: u64,
+    lamport: u64,
+    clock: str,
+    online: bool,
+    ops: Vec<OpWire>,
+    outbox_ids: Vec<str>,
+    conflicts: Vec<ConflictWire>,
+    members: Vec<str>,
+    acks: Vec<AckWire>,
+    gc_stamps: Vec<GcStampWire>,
+    pruned_ranges: Vec<RangeWire>,
+    pruned: Vec<PrunedWire>,
+    forks: Vec<ForkWire>,
+    membership_epoch: u64,
+    membership_guard: bool,
+    conflicts_dropped: u64,
+}
+
+// Payload version peek: extra fields are ignored by JSON decode.
+@derive(std.Json)
+priv struct StateVersionWire {
+    v: u64,
+}
+
+@derive(std.Json)
+priv struct StateEnvelopeWire {
+    v: u64,
+    checksum: str,
+    state: str,
 }
 
 priv fn op_to_wire(op: Op) -> OpWire {
@@ -1179,11 +3421,17 @@ priv fn op_from_wire(w: OpWire) -> Result<Op, str> {
     .Ok(op)
 }
 
+// Encoding does not validate; decode_op/decode_batch and apply run
+// validate_op, so an invalid operation encoded here is rejected by
+// every receiver. Check validate_op first when the source is untrusted.
 pub fn encode_op(op: Op) -> str {
     std.json.encode<OpWire>(op_to_wire(op))
 }
 
 pub fn decode_op(text: str) -> Result<Op, str> {
+    if text.len() > max_value_bytes() + 65536 {
+        return .Err("operation document too large: ${text.len()} bytes")
+    }
     let wire = try { std.json.decode<OpWire>(text)? } catch { _ => return .Err("operation is not valid sync JSON") }
     op_from_wire(wire)
 }
@@ -1202,12 +3450,24 @@ pub fn encode_batch(batch: Batch) -> str {
 }
 
 pub fn decode_batch(text: str) -> Result<Batch, str> {
+    // Same byte bound apply_batch / encode_signed_batch enforce:
+    // accepting a 64 MiB batch document here only to reject it
+    // whole on apply is decode-work amplification.
+    if text.len() > max_batch_bytes() {
+        return .Err("batch document too large: ${text.len()} bytes")
+    }
     let wire = try { std.json.decode<BatchWire>(text)? } catch { _ => return .Err("batch is not valid sync JSON") }
     if wire.v != 1 { return .Err("unsupported batch version: ${wire.v}") }
+    if wire.ops.len() > max_batch_ops() {
+        return .Err("batch has too many operations: ${wire.ops.len()}")
+    }
     if !is_valid_node_id(wire.from) { return .Err("bad sender node id: ${wire.from}") }
     let clock = VectorClock.decode(wire.clock)
     if clock is .Err(_) {
         return .Err(match clock { .Err(m) => m, .Ok(_) => "bad clock" })
+    }
+    if (match clock { .Ok(c) => c.encode(), .Err(_) => "" }) != wire.clock {
+        return .Err("batch clock is not in canonical form: ${wire.clock}")
     }
     let ops = Vec.new<Op>()
     for w in wire.ops {
@@ -1220,11 +3480,392 @@ pub fn decode_batch(text: str) -> Result<Batch, str> {
     .Ok(Batch { from: wire.from.clone(), clock: wire.clock.clone(), ops: ops })
 }
 
+// ---------- Ed25519 signing ----------
+//
+// Optional authentication for batches (and single operations) using
+// the standard library's Ed25519. Seeds are 32 bytes held by the
+// caller; public keys and signatures travel hex-encoded. Signing
+// proves a batch came from the holder of the seed for its claimed
+// sender identity; it does not encrypt, and operations inside a
+// signed batch still pass validate_op on apply.
+
+priv fn seed_array(seed: Vec<u8>) -> Result<[u8; 32], str> {
+    if seed.len() != 32 {
+        return .Err("ed25519 seed must be 32 bytes, got ${seed.len()}")
+    }
+    let key: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        key[i] = seed[i]
+        i = i + 1
+    }
+    .Ok(key)
+}
+
+// Hex public key for a 32-byte seed. Publish this in peers'
+// trusted-key lists under the signer's effective node id.
+pub fn signing_public_key(seed: Vec<u8>) -> Result<str, str> {
+    let key = seed_array(seed)
+    if key is .Err(_) {
+        return .Err(match key { .Err(m) => m, .Ok(_) => "bad seed" })
+    }
+    let seed32: [u8; 32] = match key { .Ok(v) => v, .Err(_) => [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] }
+    .Ok(hex_encode_vec(std.crypto.ed25519_public(seed32)))
+}
+
+priv fn sign_text(seed: Vec<u8>, domain: str, text: str) -> Result<str, str> {
+    let key = seed_array(seed)
+    if key is .Err(_) {
+        return .Err(match key { .Err(m) => m, .Ok(_) => "bad seed" })
+    }
+    let seed32: [u8; 32] = match key { .Ok(v) => v, .Err(_) => [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] }
+    let message = framed([domain.clone(), text.clone()])
+    let sig = std.crypto.ed25519_sign_bytes(seed32, std.bytes.of_str(message))
+    let sig_vec = Vec.new<u8>()
+    for b in sig { sig_vec.push(b) }
+    .Ok(hex_encode_bytes(sig_vec))
+}
+
+priv fn verify_text(public_key_hex: str, signature_hex: str, domain: str, text: str) -> bool {
+    let public_key = hex_decode(public_key_hex, 32)
+    if public_key is .Err(_) { return false }
+    let signature = hex_decode(signature_hex, 64)
+    if signature is .Err(_) { return false }
+    let key_bytes = match public_key { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let sig_bytes = match signature { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let key: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        key[i] = key_bytes[i]
+        i = i + 1
+    }
+    let message = framed([domain.clone(), text.clone()])
+    std.crypto.ed25519_verify_bytes(key, std.bytes.of_str(message), sig_bytes) is .Valid
+}
+
+// Sign one operation (over its canonical JSON encoding). Returns the
+// hex signature.
+pub fn sign_op(op: Op, seed: Vec<u8>) -> Result<str, str> {
+    let checked = validate_op(op)
+    if checked is .Err(_) {
+        return .Err(match checked { .Err(m) => m, .Ok(_) => "invalid operation" })
+    }
+    sign_text(seed, "bloodstack-sync/signed-op/v1", encode_op(op))
+}
+
+pub fn verify_op_signature(op: Op, public_key_hex: str, signature_hex: str) -> bool {
+    if validate_op(op) is .Err(_) { return false }
+    verify_text(public_key_hex, signature_hex,
+        "bloodstack-sync/signed-op/v1", encode_op(op))
+}
+
+// Verify an operation signature against a trusted-key list, binding
+// the key to the operation's author: the trusted entry must name
+// op.node exactly (duplicates are ambiguous and fail), so a trusted
+// peer cannot sign operations impersonating another node.
+pub fn verify_op_signature_for(op: Op, trusted: Vec<TrustedKey>, signature_hex: str) -> bool {
+    let key = ""
+    let seen = false
+    for entry in trusted {
+        if entry.node == op.node {
+            if seen { return false }
+            seen = true
+            key = entry.public_key.clone()
+        }
+    }
+    if !seen || !is_hex64(key) { return false }
+    verify_op_signature(op, key, signature_hex)
+}
+
+// Sign a batch as an envelope JSON document naming the signer (the
+// batch's from identity), its public key, and the signature over the
+// exact batch JSON. Rejects oversized batches and invalid senders.
+pub fn encode_signed_batch(batch: Batch, seed: Vec<u8>) -> Result<str, str> {
+    if !is_valid_node_id(batch.from) {
+        return .Err("bad sender node id: ${batch.from}")
+    }
+    if batch.ops.len() > max_batch_ops() {
+        return .Err("batch has too many operations: ${batch.ops.len()}")
+    }
+    let header = VectorClock.decode(batch.clock)
+    if header is .Err(_)
+        || (match header { .Ok(c) => c.encode(), .Err(_) => "" }) != batch.clock {
+        return .Err("batch clock is not in canonical form: ${batch.clock}")
+    }
+    for op in batch.ops {
+        // A signed batch attests authorship: every operation must be
+        // authored by the signer. Relayed third-party operations go
+        // unsigned (transport-authenticated) or with per-operation
+        // signatures (sign_op / verify_op_signature_for).
+        if op.node != batch.from {
+            return .Err("signed batch operation ${op.id} is not authored by signer ${batch.from}")
+        }
+        let checked = validate_op(op)
+        if checked is .Err(_) {
+            return .Err(match checked { .Err(m) => m, .Ok(_) => "invalid operation" })
+        }
+    }
+    let public_key = signing_public_key(seed)
+    if public_key is .Err(_) {
+        return .Err(match public_key { .Err(m) => m, .Ok(_) => "bad seed" })
+    }
+    let batch_json = encode_batch(batch)
+    if batch_json.len() > max_batch_bytes() {
+        return .Err("signed batch encodes to ${batch_json.len()} bytes, past max_batch_bytes; chunk the delta")
+    }
+    let signature = sign_text(seed, "bloodstack-sync/signed-batch/v1", batch_json)
+    if signature is .Err(_) {
+        return .Err(match signature { .Err(m) => m, .Ok(_) => "bad seed" })
+    }
+    .Ok(std.json.encode<SignedBatchWire>(SignedBatchWire {
+        v: 1,
+        signer: batch.from.clone(),
+        public_key: match public_key { .Ok(v) => v, .Err(_) => "" },
+        signature: match signature { .Ok(v) => v, .Err(_) => "" },
+        batch: batch_json,
+    }))
+}
+
+// Verify and decode a signed batch against a trusted-key list: the
+// signer must be trusted, the envelope public key must match the
+// trusted key for that signer, the signature must verify over the
+// batch bytes, and the batch's from must equal the signer. Any
+// failure is an Err and no batch is returned.
+pub fn decode_signed_batch(text: str, trusted: Vec<TrustedKey>) -> Result<Batch, str> {
+    // Inner batch is byte-bounded; JSON-escaping it into the
+    // envelope at most roughly doubles it. Past that, reject
+    // before parsing/verifying tens of megabytes.
+    if text.len() > 2 * max_batch_bytes() + 65536 {
+        return .Err("signed batch document too large: ${text.len()} bytes")
+    }
+    let wire = try { std.json.decode<SignedBatchWire>(text)? } catch { _ => return .Err("signed batch is not valid sync JSON") }
+    if wire.v != 1 { return .Err("unsupported signed batch version: ${wire.v}") }
+    if !is_valid_node_id(wire.signer) {
+        return .Err("bad signer node id: ${wire.signer}")
+    }
+    let trusted_key = ""
+    let trusted_seen = false
+    for entry in trusted {
+        if entry.node == wire.signer {
+            if trusted_seen {
+                return .Err("duplicate trusted key for signer: ${wire.signer}")
+            }
+            trusted_seen = true
+            trusted_key = entry.public_key.clone()
+        }
+    }
+    if trusted_key.is_empty() {
+        return .Err("untrusted signer: ${wire.signer}")
+    }
+    if !is_hex64(trusted_key) {
+        return .Err("trusted key for ${wire.signer} is not a hex public key")
+    }
+    if wire.public_key != trusted_key {
+        return .Err("public key does not match trusted key for ${wire.signer}")
+    }
+    if wire.batch.len() > max_batch_bytes() {
+        return .Err("signed batch inner document too large: ${wire.batch.len()} bytes")
+    }
+    if !verify_text(wire.public_key, wire.signature,
+        "bloodstack-sync/signed-batch/v1", wire.batch) {
+        return .Err("signed batch signature verification failed")
+    }
+    let batch = decode_batch(wire.batch)
+    if batch is .Err(_) {
+        return .Err(match batch { .Err(m) => m, .Ok(_) => "bad batch" })
+    }
+    let decoded = match batch {
+        .Ok(v) => v,
+        .Err(_) => Batch { from: "", clock: "", ops: Vec.new<Op>() },
+    }
+    if decoded.from != wire.signer {
+        return .Err("batch sender ${decoded.from} does not match signer ${wire.signer}")
+    }
+    for op in decoded.ops {
+        if op.node != wire.signer {
+            return .Err("signed batch operation ${op.id} is not authored by signer ${wire.signer}")
+        }
+    }
+    .Ok(decoded)
+}
+
+// Verify, decode, and apply a signed batch. On success the signer's
+// header clock is also recorded as its ack frontier when the signer
+// is a declared member -- the signature is what makes that claim
+// trustworthy enough for causal-stability GC. (The ack is the
+// sender's frontier at send time; operations in the batch itself are
+// held here after apply regardless.)
+pub fn Replica.apply_signed_batch(mut r: Replica, text: str, trusted: Vec<TrustedKey>) -> Result<SyncStats, str> {
+    let batch = decode_signed_batch(text, trusted)
+    if batch is .Err(_) {
+        return .Err(match batch { .Err(m) => m, .Ok(_) => "bad signed batch" })
+    }
+    let decoded = match batch {
+        .Ok(v) => v,
+        .Err(_) => Batch { from: "", clock: "", ops: Vec.new<Op>() },
+    }
+    let stats = r.apply_batch(decoded)
+    if stats.rejected == 0 {
+        // Record the ack only when the batch applied cleanly: a
+        // batch whose operations were rejected (fork, drift) must
+        // not also move the signer's ack frontier here. Replaying
+        // an old signed batch is then harmless: operations are
+        // Duplicate and the ack merges monotonically.
+        let header_clock = match VectorClock.decode(decoded.clock) {
+            .Ok(c) => c,
+            .Err(_) => VectorClock.new(),
+        }
+        let _ = r.record_ack(decoded.from, header_clock)
+    }
+    .Ok(stats)
+}
+
+// Signed batch with all-or-nothing apply (see apply_batch_atomic):
+// a rejected operation rolls the whole batch back and no ack is
+// recorded.
+pub fn Replica.apply_signed_batch_atomic(mut r: Replica, text: str, trusted: Vec<TrustedKey>) -> Result<SyncStats, str> {
+    let batch = decode_signed_batch(text, trusted)
+    if batch is .Err(_) {
+        return .Err(match batch { .Err(m) => m, .Ok(_) => "bad signed batch" })
+    }
+    let decoded = match batch {
+        .Ok(v) => v,
+        .Err(_) => Batch { from: "", clock: "", ops: Vec.new<Op>() },
+    }
+    let stats = r.apply_batch_atomic(decoded)
+    if stats.rejected == 0 {
+        let header_clock = match VectorClock.decode(decoded.clock) {
+            .Ok(c) => c,
+            .Err(_) => VectorClock.new(),
+        }
+        let _ = r.record_ack(decoded.from, header_clock)
+    }
+    .Ok(stats)
+}
+
+// ---------- signed-by-default transport helpers ----------
+//
+// The recommended network path. Unsigned apply()/apply_batch()
+// accept any well-formed operation from any claimed author (actor
+// spoofing by design, for in-process or transport-authenticated
+// use); these helpers fail closed instead: the sender emits only
+// Ed25519-signed batches of its own operations, and the receiver
+// verifies the author-bound trusted key before anything applies.
+
+priv fn sign_batches(batches: Vec<Batch>, seed: Vec<u8>) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    for batch in batches {
+        for op in batch.ops {
+            if op.node != batch.from {
+                // No silent drop: a delta carrying relayed
+                // third-party operations cannot be signed by this
+                // replica. Send those with per-operation
+                // signatures (sign_op / apply_signed_op) or over a
+                // transport that authenticates the relayer.
+                return .Err("signed delta contains operation ${op.id} authored by ${op.node}, not signer ${batch.from}; relay it with a per-operation signature instead")
+            }
+        }
+        let signed = encode_signed_batch(batch, seed)
+        if signed is .Err(_) {
+            return .Err(match signed { .Err(m) => m, .Ok(_) => "bad signed batch" })
+        }
+        let text = match signed { .Ok(v) => v, .Err(_) => "" }
+        out.push(text.clone())
+    }
+    .Ok(out)
+}
+
+// Signed form of make_batches(): the outbox as signed batch
+// documents, chunked within the same count/byte bounds.
+pub fn Replica.make_signed_batches(r: Replica, seed: Vec<u8>) -> Result<Vec<str>, str> {
+    sign_batches(r.make_batches(), seed)
+}
+
+// Signed form of make_delta_batches(). Errors (emitting nothing)
+// when the delta contains operations authored by other nodes.
+pub fn Replica.make_signed_delta_batches(r: Replica, peer_clock: VectorClock, seed: Vec<u8>) -> Result<Vec<str>, str> {
+    sign_batches(r.make_delta_batches(peer_clock), seed)
+}
+
+// Signed form of make_delta_batches_ranges(), same foreign-author
+// rule as make_signed_delta_batches().
+pub fn Replica.make_signed_delta_batches_ranges(r: Replica, peer_ranges: Vec<SeenRange>, seed: Vec<u8>) -> Result<Vec<str>, str> {
+    sign_batches(r.make_delta_batches_ranges(peer_ranges), seed)
+}
+
+// Verify and apply one operation against a trusted-key list,
+// binding the key to op.node. Verification and apply are one
+// call so the operation checked is the operation applied; a bad
+// or untrusted signature is an Err with no state change. This is
+// also how relayed third-party operations move signed.
+pub fn Replica.apply_signed_op(mut r: Replica, op: Op, signature_hex: str, trusted: Vec<TrustedKey>) -> Result<ApplyOutcome, str> {
+    if !verify_op_signature_for(op, trusted, signature_hex) {
+        return .Err("operation ${op.id} signature does not verify for author ${op.node} against the trusted keys")
+    }
+    r.apply_checked(op)
+}
+
+// Verify and apply a sequence of signed batch documents (the
+// output of make_signed_batches / make_signed_delta_batches).
+// Stops at the first verification failure; batches before it stay
+// applied (partial progress, like apply_batch). Prefer
+// apply_signed_batches_atomic when the sequence is one unit.
+pub fn Replica.apply_signed_batches(mut r: Replica, texts: Vec<str>, trusted: Vec<TrustedKey>) -> Result<SyncStats, str> {
+    if texts.len() > max_state_chunks() {
+        return .Err("too many signed batches: ${texts.len()}")
+    }
+    let total = SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 }
+    for text in texts {
+        let applied = r.apply_signed_batch(text, trusted)
+        if applied is .Err(_) {
+            return .Err(match applied { .Err(m) => m, .Ok(_) => "bad signed batch" })
+        }
+        let stats = match applied {
+            .Ok(v) => v,
+            .Err(_) => SyncStats { applied: 0, duplicates: 0, stale: 0, conflicts: 0, rejected: 0 },
+        }
+        total.applied = total.applied + stats.applied
+        total.duplicates = total.duplicates + stats.duplicates
+        total.stale = total.stale + stats.stale
+        total.conflicts = total.conflicts + stats.conflicts
+        total.rejected = total.rejected + stats.rejected
+    }
+    .Ok(total)
+}
+
+// All-or-nothing form of apply_signed_batches(): a verification
+// failure or any rejected operation rolls the whole sequence
+// back (fork evidence retained, as in apply_batch_atomic) and no
+// ack from the sequence is recorded.
+pub fn Replica.apply_signed_batches_atomic(mut r: Replica, texts: Vec<str>, trusted: Vec<TrustedKey>) -> Result<SyncStats, str> {
+    if texts.len() > max_state_chunks() {
+        return .Err("too many signed batches: ${texts.len()}")
+    }
+    let snapshot = r.snapshot_clone()
+    let applied = r.apply_signed_batches(texts, trusted)
+    let rejected = match applied { .Ok(v) => v.rejected, .Err(_) => 1 }
+    if rejected > 0 {
+        let evidence = r.fork_log.clone()
+        r.restore_from(move snapshot)
+        for f in evidence {
+            r.record_fork(f.op_id, f.held_digest, f.rejected_digest)
+        }
+    }
+    applied
+}
+
 // ---------- state export / import ----------
 
-// Serialize the full replica state (operation log, outbox membership,
-// conflicts, clocks) as one JSON document the caller can store anywhere.
-// Entries are rebuilt by replaying the log on import.
+// Serialize the full replica state as one JSON document: a v2
+// envelope {"v":2,"checksum":<sha256 hex>,"state":<payload JSON>}
+// where the checksum covers the exact payload bytes. The payload
+// carries the operation log, outbox membership, conflicts with
+// identity, membership and acks, retained GC stamp summaries, and
+// pruned-operation ranges/digests, so compaction survives a restart:
+// importing never resurrects a compacted tombstone or pruned log
+// entry. Entries are rebuilt by replaying the log on import.
 pub fn Replica.export_state(r: Replica) -> str {
     let ops = Vec.new<OpWire>()
     for op in r.log { ops.push(op_to_wire(op)) }
@@ -1233,20 +3874,66 @@ pub fn Replica.export_state(r: Replica) -> str {
     let conflicts = Vec.new<ConflictWire>()
     for c in r.conflict_log {
         conflicts.push(ConflictWire {
+            id: c.id.clone(),
             key: c.key.clone(),
             existing_value: c.existing_value.clone(),
             existing_deleted: c.existing_deleted,
             existing_node: c.existing_node.clone(),
+            existing_op_id: c.existing_op_id.clone(),
+            existing_seq: c.existing_seq,
+            existing_lamport: c.existing_lamport,
+            existing_clock: c.existing_clock.clone(),
             incoming_value: c.incoming_value.clone(),
             incoming_deleted: c.incoming_deleted,
             incoming_node: c.incoming_node.clone(),
+            incoming_op_id: c.incoming_op_id.clone(),
+            incoming_seq: c.incoming_seq,
+            incoming_lamport: c.incoming_lamport,
+            incoming_clock: c.incoming_clock.clone(),
             winner_node: c.winner_node.clone(),
+            winner_op_id: c.winner_op_id.clone(),
             lamport: c.lamport,
+            resolved: c.resolved,
+            resolved_by: c.resolved_by.clone(),
         })
     }
-    std.json.encode<StateWire>(StateWire {
-        v: 1,
+    let acks = Vec.new<AckWire>()
+    for ack in r.acks {
+        acks.push(AckWire { node: ack.node.clone(), clock: ack.clock.clone() })
+    }
+    let gc_stamps = Vec.new<GcStampWire>()
+    for stamp in r.gc_stamps {
+        gc_stamps.push(GcStampWire {
+            key: stamp.key.clone(),
+            lamport: stamp.lamport,
+            node: stamp.node.clone(),
+            seq: stamp.seq,
+            clock: stamp.clock.clone(),
+        })
+    }
+    let pruned_ranges = Vec.new<RangeWire>()
+    for range in r.pruned {
+        pruned_ranges.push(RangeWire {
+            node: range.node.clone(), lo: range.lo, hi: range.hi,
+        })
+    }
+    let pruned = Vec.new<PrunedWire>()
+    for entry in r.pruned_ops {
+        pruned.push(PrunedWire { id: entry.id.clone(), digest: entry.digest.clone() })
+    }
+    let forks = Vec.new<ForkWire>()
+    for f in r.fork_log {
+        forks.push(ForkWire {
+            op_id: f.op_id.clone(),
+            held_digest: f.held_digest.clone(),
+            rejected_digest: f.rejected_digest.clone(),
+        })
+    }
+    let payload = std.json.encode<StateWire>(StateWire {
+        v: 4,
         node: r.node.clone(),
+        epoch: r.epoch,
+        incarnation: r.incarnation.clone(),
         seq: r.seq,
         lamport: r.lamport,
         clock: r.clock.encode(),
@@ -1254,23 +3941,557 @@ pub fn Replica.export_state(r: Replica) -> str {
         ops: ops,
         outbox_ids: outbox_ids,
         conflicts: conflicts,
+        members: r.members(),
+        acks: acks,
+        gc_stamps: gc_stamps,
+        pruned_ranges: pruned_ranges,
+        pruned: pruned,
+        forks: forks,
+        membership_epoch: r.membership_epoch,
+        membership_guard: r.membership_guard,
+        conflicts_dropped: r.conflicts_dropped,
+    })
+    std.json.encode<StateEnvelopeWire>(StateEnvelopeWire {
+        v: 2,
+        checksum: sha256_hex(payload),
+        state: payload,
     })
 }
 
-// Rebuild a replica from export_state JSON. The stored log is replayed
-// through the same validation as live delivery, and the stored
-// seq/lamport/clock are checked against the replayed log instead of
-// trusted: a crafted state cannot poison the frontier (derived from
-// held operations only; the stored clock is syntax-checked and then
-// ignored), exhaust seq/lamport, duplicate outbox entries, or smuggle
-// in an operation apply() would reject. Any inconsistency is an Err
-// and no replica is returned.
+// Parse "node:seq" operation ids strictly; returns (node, seq) via a
+// SeenRange-shaped pair (node, lo=hi=seq) or None.
+priv fn parse_op_id(id: str) -> Option<SeenRange> {
+    let parts = id.split(":")
+    if parts.len() != 2 { return .None }
+    if !is_valid_node_id(parts[0]) { return .None }
+    let seq = try { std.num.parse_u64(parts[1])? } catch { _ => return .None }
+    if seq == 0 || seq > max_op_seq() { return .None }
+    if id != "${parts[0]}:${seq}" { return .None }
+    .Some(SeenRange { node: parts[0].clone(), lo: seq, hi: seq })
+}
+
+priv fn valid_stamp_clock(clock_text: str, node: str, seq: u64, lamport: u64) -> bool {
+    let decoded = VectorClock.decode(clock_text)
+    if decoded is .Err(_) { return false }
+    let clock = match decoded { .Ok(c) => c, .Err(_) => VectorClock.new() }
+    if clock.encode() != clock_text { return false }
+    if clock.get(node) != seq { return false }
+    for e in clock.entries {
+        if e.count > lamport { return false }
+    }
+    true
+}
+
+// Replay stored operations through live validation. A duplicate or
+// pruned operation inside a state document is an inconsistency, not
+// a redelivery, and is rejected.
+priv fn Replica.replay_state_ops(mut r: Replica, ops: Vec<OpWire>) -> Result<bool, str> {
+    for w in ops {
+        let decoded = op_from_wire(w)
+        if decoded is .Err(_) {
+            return .Err(match decoded { .Err(m) => m, .Ok(_) => "bad operation" })
+        }
+        let op = match decoded { .Ok(o) => o, .Err(_) => r.log[0].clone() }
+        let outcome = r.apply_checked_bounded(op, false)
+        if outcome is .Err(_) {
+            return .Err(match outcome { .Err(m) => m, .Ok(_) => "bad operation" })
+        }
+        if outcome is .Ok(.Duplicate) {
+            return .Err("duplicate operation in state: ${op.id}")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn Replica.restore_outbox(mut r: Replica, outbox_ids: Vec<str>) -> Result<bool, str> {
+    r.outbox = Vec.new<Op>()
+    let queued = std.Set.new<str>()
+    for id in outbox_ids {
+        if !queued.insert(id.clone()) { continue }
+        let pos = r.op_index.lookup(id.clone())
+        if pos is .None {
+            return .Err("outbox id not in state log: ${id}")
+        }
+        r.outbox.push(r.log[pos ?? 0].clone())
+    }
+    .Ok(true)
+}
+
+// Rebuild a replica from export_state JSON (v2 envelope with
+// checksum, or a legacy v1 document). The checksum is verified
+// before the payload is parsed; the stored log is then replayed
+// through the same validation as live delivery, and stored
+// seq/lamport/frontier are checked against the replayed log plus
+// pruned ranges instead of trusted: a crafted or corrupted state
+// cannot poison the frontier, exhaust seq/lamport, resurrect a
+// compacted tombstone, duplicate outbox entries, or smuggle in an
+// operation apply() would reject. Membership/acks/GC summaries in
+// the payload are restored as recorded -- the checksum proves
+// integrity, not authorship; use export_state_signed /
+// import_state_signed when authorship matters. Any inconsistency is
+// an Err and no replica is returned.
 pub fn Replica.import_state(text: str) -> Result<Replica, str> {
-    let wire = try { std.json.decode<StateWire>(text)? } catch { _ => return .Err("state is not valid sync JSON") }
+    Replica.import_state_with_limit(text, max_state_bytes())
+}
+
+priv fn Replica.import_state_with_limit(text: str, limit: u64) -> Result<Replica, str> {
+    if text.len() > limit {
+        return .Err("state document too large: ${text.len()} bytes")
+    }
+    let envelope = try { std.json.decode<StateEnvelopeWire>(text)? } catch { _ => StateEnvelopeWire { v: 0, checksum: "", state: "" } }
+    if envelope.v == 2 {
+        return Replica.import_state_v2(envelope)
+    }
+    if envelope.v != 0 {
+        return .Err("unsupported state version: ${envelope.v}")
+    }
+    Replica.import_state_v1(text)
+}
+
+// Import only the checksummed envelope format save() writes,
+// rejecting legacy v1 documents. import_state keeps v1
+// compatibility for explicit migration; anything that expects a
+// document this version wrote -- load(), signed state -- uses
+// this, so a v1 document (no checksum, no GC
+// summaries/membership/epoch, seq rollback and tombstone
+// resurrection by omission) cannot be substituted for a current
+// state file as a schema downgrade.
+pub fn Replica.import_state_strict(text: str) -> Result<Replica, str> {
+    Replica.import_state_strict_with_limit(text, max_state_bytes())
+}
+
+priv fn Replica.import_state_strict_with_limit(text: str, limit: u64) -> Result<Replica, str> {
+    if text.len() > limit {
+        return .Err("state document too large: ${text.len()} bytes")
+    }
+    let envelope = try { std.json.decode<StateEnvelopeWire>(text)? } catch { _ => StateEnvelopeWire { v: 0, checksum: "", state: "" } }
+    if envelope.v != 2 {
+        return .Err("unsupported state version: ${envelope.v} (strict import requires the checksummed envelope)")
+    }
+    Replica.import_state_v2(envelope)
+}
+
+priv fn Replica.import_state_v2(envelope: StateEnvelopeWire) -> Result<Replica, str> {
+    if !is_hex64(envelope.checksum) {
+        return .Err("state checksum is not sha256 hex")
+    }
+    if sha256_hex(envelope.state) != envelope.checksum {
+        return .Err("state checksum mismatch")
+    }
+    let peek = try { std.json.decode<StateVersionWire>(envelope.state)? } catch { _ => return .Err("state payload is not valid sync JSON") }
+    if peek.v == 2 {
+        let old = try { std.json.decode<StateWireV2>(envelope.state)? } catch { _ => return .Err("state payload is not valid sync JSON") }
+        return Replica.import_state_payload(StateWire {
+            v: 2,
+            node: old.node,
+            epoch: old.epoch,
+            incarnation: "",
+            seq: old.seq,
+            lamport: old.lamport,
+            clock: old.clock,
+            online: old.online,
+            ops: old.ops,
+            outbox_ids: old.outbox_ids,
+            conflicts: old.conflicts,
+            members: old.members,
+            acks: old.acks,
+            gc_stamps: old.gc_stamps,
+            pruned_ranges: old.pruned_ranges,
+            pruned: old.pruned,
+            forks: Vec.new<ForkWire>(),
+            membership_epoch: 0,
+            membership_guard: false,
+            conflicts_dropped: 0,
+        })
+    }
+    if peek.v == 3 {
+        let old = try { std.json.decode<StateWireV3>(envelope.state)? } catch { _ => return .Err("state payload is not valid sync JSON") }
+        return Replica.import_state_payload(StateWire {
+            v: 3,
+            node: old.node,
+            epoch: old.epoch,
+            incarnation: old.incarnation,
+            seq: old.seq,
+            lamport: old.lamport,
+            clock: old.clock,
+            online: old.online,
+            ops: old.ops,
+            outbox_ids: old.outbox_ids,
+            conflicts: old.conflicts,
+            members: old.members,
+            acks: old.acks,
+            gc_stamps: old.gc_stamps,
+            pruned_ranges: old.pruned_ranges,
+            pruned: old.pruned,
+            forks: old.forks,
+            membership_epoch: 0,
+            membership_guard: false,
+            conflicts_dropped: 0,
+        })
+    }
+    if peek.v != 4 {
+        return .Err("unsupported state payload version: ${peek.v}")
+    }
+    let wire = try { std.json.decode<StateWire>(envelope.state)? } catch { _ => return .Err("state payload is not valid sync JSON") }
+    Replica.import_state_payload(wire)
+}
+
+priv fn Replica.import_state_payload(wire: StateWire) -> Result<Replica, str> {
+    if !is_valid_node_id(wire.node) { return .Err("bad node id in state: ${wire.node}") }
+    if wire.epoch == 0 || wire.epoch > 999999999 {
+        return .Err("bad epoch in state: ${wire.epoch}")
+    }
+    if wire.forks.len() > 1024 {
+        return .Err("state document has too many fork records")
+    }
+    if !wire.incarnation.is_empty() {
+        let prefix = "${wire.node}-e${wire.epoch}-"
+        if wire.epoch <= 1 || !wire.incarnation.starts_with(prefix)
+            || wire.incarnation.len() != prefix.len() + 24
+            || !is_valid_node_id(wire.incarnation)
+            || !is_reserved_epoch_id(wire.incarnation) {
+            return .Err("bad incarnation id in state: ${wire.incarnation}")
+        }
+    }
+    if wire.ops.len() > max_state_ops()
+        || wire.conflicts.len() > max_state_ops()
+        || wire.gc_stamps.len() > max_state_ops()
+        || wire.pruned.len() > max_state_ops()
+        || wire.pruned_ranges.len() > max_state_ops()
+        || wire.forks.len() > 1024
+        || wire.members.len() > max_members()
+        || wire.acks.len() > max_members()
+        || wire.outbox_ids.len() > wire.ops.len() {
+        return .Err("state document has too many records")
+    }
+    if wire.membership_epoch > max_lamport()
+        || wire.conflicts_dropped > max_lamport() {
+        return .Err("state membership/conflict counters too large")
+    }
+    if wire.membership_guard && wire.members.is_empty() {
+        // A guard with no membership would reject every remote
+        // author; export_state() never writes that combination.
+        return .Err("state membership guard is on with no declared members")
+    }
+    if wire.seq > max_op_seq() { return .Err("state seq too large: ${wire.seq}") }
+    if wire.lamport > max_lamport() {
+        return .Err("state lamport too large: ${wire.lamport}")
+    }
+    let r = Replica.new(wire.node)
+    r.epoch = wire.epoch
+    r.incarnation = wire.incarnation.clone()
+    let effective = r.effective_id()
+    if !is_valid_node_id(effective) {
+        return .Err("bad effective node id in state: ${effective}")
+    }
+    // GC summaries first, so replay cannot resurrect compacted keys.
+    for stamp in wire.gc_stamps {
+        if stamp.key.is_empty() || stamp.key.len() > max_key_bytes()
+            || !is_valid_node_id(stamp.node)
+            || stamp.seq == 0 || stamp.seq > max_op_seq()
+            || stamp.lamport < stamp.seq || stamp.lamport > max_lamport()
+            || !valid_stamp_clock(stamp.clock, stamp.node, stamp.seq, stamp.lamport) {
+            return .Err("bad gc stamp in state for key: ${stamp.key}")
+        }
+        if r.gc_index.lookup(stamp.key.clone()) is .Some(_) {
+            return .Err("duplicate gc stamp in state for key: ${stamp.key}")
+        }
+        r.gc_index.insert(stamp.key.clone(), r.gc_stamps.len())
+        r.gc_stamps.push(GcStamp {
+            key: stamp.key.clone(),
+            lamport: stamp.lamport,
+            node: stamp.node.clone(),
+            seq: stamp.seq,
+            clock: stamp.clock.clone(),
+        })
+    }
+    // Pruned ranges/digests must agree exactly.
+    let intervals = Vec.new<SeenRange>()
+    let range_total: u64 = 0
+    for range in wire.pruned_ranges {
+        if !is_valid_node_id(range.node)
+            || range.lo == 0 || range.lo > range.hi
+            || range.hi > max_op_seq() {
+            return .Err("bad pruned range in state: ${range.node}")
+        }
+        range_total = range_total + (range.hi - range.lo + 1)
+        intervals.push(SeenRange { node: range.node.clone(), lo: range.lo, hi: range.hi })
+    }
+    if range_total != wire.pruned.len() {
+        return .Err("pruned ranges cover ${range_total} operations but ${wire.pruned.len()} digests are stored")
+    }
+    let merged = merge_ranges(intervals)
+    let merged_total: u64 = 0
+    for range in merged {
+        merged_total = merged_total + (range.hi - range.lo + 1)
+    }
+    if merged_total != range_total {
+        return .Err("pruned ranges overlap in state")
+    }
+    r.pruned = merged
+    // Index merged ranges by node for binary-search coverage checks:
+    // scanning every range per pruned entry is quadratic on a
+    // crafted state with many single-operation ranges.
+    let ranges_by_node = Map.new<str, Vec<SeenRange>>()
+    for range in r.pruned {
+        let list = match ranges_by_node.lookup(range.node.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<SeenRange>(),
+        }
+        list.push(range.clone())
+        ranges_by_node.insert(range.node.clone(), list)
+    }
+    let own_pruned_max: u64 = 0
+    for entry in wire.pruned {
+        if !is_hex64(entry.digest) {
+            return .Err("bad pruned digest in state for: ${entry.id}")
+        }
+        let parsed = parse_op_id(entry.id)
+        if parsed is .None {
+            return .Err("bad pruned operation id in state: ${entry.id}")
+        }
+        let id_range = parsed ?? SeenRange { node: "", lo: 0, hi: 0 }
+        let covered = false
+        let node_ranges = match ranges_by_node.lookup(id_range.node.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<SeenRange>(),
+        }
+        let lo_i: u64 = 0
+        let hi_i = node_ranges.len()
+        loop {
+            if lo_i >= hi_i { break }
+            let mid = lo_i + (hi_i - lo_i) / 2
+            if node_ranges[mid].lo <= id_range.lo {
+                lo_i = mid + 1
+            } else {
+                hi_i = mid
+            }
+        }
+        if lo_i > 0 && id_range.lo <= node_ranges[lo_i - 1].hi {
+            covered = true
+        }
+        if !covered {
+            return .Err("pruned operation outside pruned ranges: ${entry.id}")
+        }
+        if r.pruned_digests.lookup(entry.id.clone()) is .Some(_) {
+            return .Err("duplicate pruned operation in state: ${entry.id}")
+        }
+        r.pruned_digests.insert(entry.id.clone(), entry.digest.clone())
+        r.pruned_ops.push(PrunedOp { id: entry.id.clone(), digest: entry.digest.clone() })
+        r.seen_max.set_max(id_range.node, id_range.lo)
+        if id_range.node == effective && id_range.lo > own_pruned_max {
+            own_pruned_max = id_range.lo
+        }
+    }
+    // Frontier starts from pruned coverage; replay advances it over
+    // contiguous log operations.
+    for range in r.pruned {
+        if range.lo == 1 {
+            r.clock.set_max(range.node, range.hi)
+        }
+    }
+    let replayed = r.replay_state_ops(wire.ops)
+    if replayed is .Err(_) {
+        return .Err(match replayed { .Err(m) => m, .Ok(_) => "bad state" })
+    }
+    // Stored counters/frontier must match the derived state exactly.
+    let expected_seq = if r.seq > own_pruned_max { r.seq } else { own_pruned_max }
+    if wire.seq != expected_seq {
+        return .Err("state seq ${wire.seq} does not match replayed log seq ${expected_seq}")
+    }
+    if wire.lamport != r.lamport {
+        return .Err("state lamport ${wire.lamport} does not match replayed log lamport ${r.lamport}")
+    }
+    if wire.clock != r.clock.encode() {
+        return .Err("state clock ${wire.clock} does not match derived frontier ${r.clock.encode()}")
+    }
+    // GC summaries must name a delete this state actually holds (in
+    // the log, or pruned with a retained digest) and cannot be ahead
+    // of the state lamport. A phantom summary would suppress a key
+    // forever and make local writes mint operations peers install
+    // while this replica keeps the key deleted.
+    for stamp in wire.gc_stamps {
+        if stamp.lamport > wire.lamport {
+            return .Err("gc stamp for key ${stamp.key} is ahead of state lamport")
+        }
+        let stamp_id = "${stamp.node}:${stamp.seq}"
+        let stamp_pos = r.op_index.lookup(stamp_id.clone())
+        if stamp_pos is .Some(_) {
+            let held = r.log[stamp_pos ?? 0].clone()
+            if !(held.kind is .Delete) || held.key != stamp.key
+                || held.lamport != stamp.lamport || held.clock != stamp.clock {
+                return .Err("gc stamp for key ${stamp.key} does not match held operation ${stamp_id}")
+            }
+        } else if r.pruned_digests.lookup(stamp_id.clone()) is .None {
+            return .Err("gc stamp for key ${stamp.key} names operation ${stamp_id} not held in state")
+        }
+    }
+    // Conflicts: stored history is authoritative, shape-checked and
+    // identity-checked.
+    r.conflict_log = Vec.new<Conflict>()
+    let conflict_ids = std.Set.new<str>()
+    for c in wire.conflicts {
+        if c.key.is_empty() || c.key.len() > max_key_bytes()
+            || c.existing_value.len() > max_value_bytes()
+            || c.incoming_value.len() > max_value_bytes()
+            || (c.existing_deleted && !c.existing_value.is_empty())
+            || (c.incoming_deleted && !c.incoming_value.is_empty())
+            || !is_valid_node_id(c.existing_node)
+            || !is_valid_node_id(c.incoming_node)
+            || !is_valid_node_id(c.winner_node)
+            || c.existing_op_id != "${c.existing_node}:${c.existing_seq}"
+            || c.incoming_op_id != "${c.incoming_node}:${c.incoming_seq}"
+            || c.existing_seq == 0 || c.incoming_seq == 0
+            || c.existing_lamport < c.existing_seq
+            || c.incoming_lamport < c.incoming_seq
+            || c.existing_lamport > max_lamport()
+            || c.incoming_lamport > max_lamport()
+            || !valid_stamp_clock(c.existing_clock, c.existing_node, c.existing_seq, c.existing_lamport)
+            || !valid_stamp_clock(c.incoming_clock, c.incoming_node, c.incoming_seq, c.incoming_lamport)
+            || (c.winner_op_id != c.existing_op_id && c.winner_op_id != c.incoming_op_id)
+            || c.existing_op_id == c.incoming_op_id
+            || c.lamport > wire.lamport
+            || c.lamport != (if c.existing_lamport > c.incoming_lamport { c.existing_lamport } else { c.incoming_lamport })
+            || c.id != conflict_id(c.key, c.existing_op_id, c.incoming_op_id)
+            || (c.resolved && parse_op_id(c.resolved_by) is .None)
+            || (c.resolved && (c.resolved_by == c.existing_op_id || c.resolved_by == c.incoming_op_id))
+            || (!c.resolved && !c.resolved_by.is_empty()) {
+            return .Err("bad conflict record in state for key: ${c.key}")
+        }
+        let winner_node_ok = (c.winner_op_id == c.existing_op_id
+                && c.winner_node == c.existing_node)
+            || (c.winner_op_id == c.incoming_op_id
+                && c.winner_node == c.incoming_node)
+        if !winner_node_ok {
+            return .Err("conflict winner mismatch in state for key: ${c.key}")
+        }
+        // The stored pair must be a real divergence: concurrent (or
+        // equal-clock) clocks, differing outcomes, and the LWW stamp
+        // winner named -- not a crafted record resolve_conflict
+        // would later act on.
+        let existing_op = Op {
+            id: c.existing_op_id.clone(), node: c.existing_node.clone(),
+            seq: c.existing_seq, lamport: c.existing_lamport,
+            kind: if c.existing_deleted { .Delete } else { .Put },
+            key: c.key.clone(), value: c.existing_value.clone(),
+            clock: c.existing_clock.clone(), wall_ms: 0,
+        }
+        let incoming_op = Op {
+            id: c.incoming_op_id.clone(), node: c.incoming_node.clone(),
+            seq: c.incoming_seq, lamport: c.incoming_lamport,
+            kind: if c.incoming_deleted { .Delete } else { .Put },
+            key: c.key.clone(), value: c.incoming_value.clone(),
+            clock: c.incoming_clock.clone(), wall_ms: 0,
+        }
+        let expected_winner = if op_stamp_wins(incoming_op, existing_op) {
+            c.incoming_op_id.clone()
+        } else {
+            c.existing_op_id.clone()
+        }
+        let existing_clock = match VectorClock.decode(c.existing_clock) {
+            .Ok(v) => v, .Err(_) => VectorClock.new(),
+        }
+        let incoming_clock = match VectorClock.decode(c.incoming_clock) {
+            .Ok(v) => v, .Err(_) => VectorClock.new(),
+        }
+        let relation = existing_clock.compare(incoming_clock)
+        if c.winner_op_id != expected_winner
+            || !ops_diverge(existing_op, incoming_op)
+            || relation is .Before || relation is .After {
+            return .Err("conflict pair is not a concurrent divergence in state for key: ${c.key}")
+        }
+        if !conflict_ids.insert(c.id.clone()) {
+            return .Err("duplicate conflict record in state: ${c.id}")
+        }
+        r.conflict_log.push(Conflict {
+            id: c.id.clone(),
+            key: c.key.clone(),
+            existing_value: c.existing_value.clone(),
+            existing_deleted: c.existing_deleted,
+            existing_node: c.existing_node.clone(),
+            existing_op_id: c.existing_op_id.clone(),
+            existing_seq: c.existing_seq,
+            existing_lamport: c.existing_lamport,
+            existing_clock: c.existing_clock.clone(),
+            incoming_value: c.incoming_value.clone(),
+            incoming_deleted: c.incoming_deleted,
+            incoming_node: c.incoming_node.clone(),
+            incoming_op_id: c.incoming_op_id.clone(),
+            incoming_seq: c.incoming_seq,
+            incoming_lamport: c.incoming_lamport,
+            incoming_clock: c.incoming_clock.clone(),
+            winner_node: c.winner_node.clone(),
+            winner_op_id: c.winner_op_id.clone(),
+            lamport: c.lamport,
+            resolved: c.resolved,
+            resolved_by: c.resolved_by.clone(),
+        })
+    }
+    r.rebuild_conflict_indexes()
+    // Fork evidence: shape-checked, deduplicated, and the held
+    // digest must match the operation actually held (log or
+    // pruned) -- a state document cannot smuggle evidence about
+    // operations it does not hold.
+    for f in wire.forks {
+        if parse_op_id(f.op_id) is .None
+            || !is_hex64(f.held_digest) || !is_hex64(f.rejected_digest)
+            || f.held_digest == f.rejected_digest {
+            return .Err("bad fork record in state for: ${f.op_id}")
+        }
+        let held = r.op_digest_of(f.op_id)
+        if held is .None || (held ?? "") != f.held_digest {
+            return .Err("fork record held digest does not match held operation: ${f.op_id}")
+        }
+        let before = r.fork_log.len()
+        r.record_fork(f.op_id, f.held_digest, f.rejected_digest)
+        if r.fork_log.len() == before {
+            return .Err("duplicate fork record in state for: ${f.op_id}")
+        }
+    }
+    if !wire.members.is_empty() {
+        let declared = r.declare_members(wire.members)
+        if declared is .Err(_) {
+            return .Err(match declared { .Err(m) => m, .Ok(_) => "bad members" })
+        }
+    }
+    for ack in wire.acks {
+        if ack.node == r.effective_id() { continue }
+        // Acks stored without declared membership (older exports)
+        // are dropped, never promoted to GC-trusted member acks.
+        if wire.members.is_empty() { continue }
+        let ack_clock = VectorClock.decode(ack.clock)
+        if ack_clock is .Err(_) {
+            return .Err("bad ack clock in state for: ${ack.node}")
+        }
+        let decoded = match ack_clock { .Ok(c) => c, .Err(_) => VectorClock.new() }
+        let recorded = r.record_ack(ack.node, decoded)
+        if recorded is .Err(_) {
+            return .Err(match recorded { .Err(m) => m, .Ok(_) => "bad ack" })
+        }
+    }
+    let outbox = r.restore_outbox(wire.outbox_ids)
+    if outbox is .Err(_) {
+        return .Err(match outbox { .Err(m) => m, .Ok(_) => "bad outbox" })
+    }
+    // Set after declare_members (which bumps the epoch for its own
+    // declaration) and after replay (which may count dropped
+    // conflicts): the stored generation/guard/count are exact.
+    r.membership_epoch = wire.membership_epoch
+    r.membership_guard = wire.membership_guard
+    r.conflicts_dropped = wire.conflicts_dropped
+    r.online = wire.online
+    .Ok(r)
+}
+
+priv fn Replica.import_state_v1(text: str) -> Result<Replica, str> {
+    let wire = try { std.json.decode<StateWireV1>(text)? } catch { _ => return .Err("state is not valid sync JSON") }
     if wire.v != 1 { return .Err("unsupported state version: ${wire.v}") }
     if !is_valid_node_id(wire.node) { return .Err("bad node id in state: ${wire.node}") }
     if VectorClock.decode(wire.clock) is .Err(_) {
         return .Err("bad clock in state: ${wire.clock}")
+    }
+    if wire.ops.len() > max_state_ops() || wire.conflicts.len() > max_state_ops() {
+        return .Err("state document has too many records")
     }
     if wire.seq > max_op_seq() { return .Err("state seq too large: ${wire.seq}") }
     if wire.lamport > max_lamport() {
@@ -1280,85 +4501,608 @@ pub fn Replica.import_state(text: str) -> Result<Replica, str> {
         return .Err("state seq ${wire.seq} is ahead of lamport ${wire.lamport}")
     }
     let r = Replica.new(wire.node)
-    for w in wire.ops {
-        let decoded = op_from_wire(w)
-        if decoded is .Err(_) {
-            return .Err(match decoded { .Err(m) => m, .Ok(_) => "bad operation" })
-        }
-        let op = match decoded { .Ok(o) => o, .Err(_) => r.log[0].clone() }
-        let outcome = r.apply_checked(op)
-        if outcome is .Err(_) {
-            return .Err(match outcome { .Err(m) => m, .Ok(_) => "bad operation" })
-        }
+    let replayed = r.replay_state_ops(wire.ops)
+    if replayed is .Err(_) {
+        return .Err(match replayed { .Err(m) => m, .Ok(_) => "bad state" })
     }
-    // Stored counters may continue past the log (own operations held
-    // ahead of a gap), but only within the same drift/gap bounds live
-    // delivery enforces.
-    if wire.seq > r.clock.get(wire.node) + max_seq_gap() {
-        return .Err("state seq ${wire.seq} is too far ahead of the held frontier")
+    if wire.seq != r.seq {
+        return .Err("state seq ${wire.seq} does not match replayed log seq ${r.seq}")
     }
-    if wire.lamport > r.lamport + max_lamport_drift() {
-        return .Err("state lamport ${wire.lamport} is too far ahead of the replayed log")
+    if wire.lamport != r.lamport {
+        return .Err("state lamport ${wire.lamport} does not match replayed log lamport ${r.lamport}")
     }
-    if wire.seq > r.seq { r.seq = wire.seq }
-    if wire.lamport > r.lamport { r.lamport = wire.lamport }
-    // Replay may have recorded conflicts again; the stored list is the
-    // authoritative history, so restore it exactly, after checking its
-    // shape.
+    // Legacy conflicts have no operation identity; synthesize the
+    // fields that can be derived and mark identity unknown (empty
+    // op ids). They remain readable history; new conflicts recorded
+    // after import carry full identity.
     r.conflict_log = Vec.new<Conflict>()
     for c in wire.conflicts {
         if c.key.is_empty() || c.key.len() > max_key_bytes()
             || !is_valid_node_id(c.existing_node)
             || !is_valid_node_id(c.incoming_node)
             || !is_valid_node_id(c.winner_node)
-            || c.lamport > max_lamport() {
+            || c.lamport > wire.lamport {
             return .Err("bad conflict record in state for key: ${c.key}")
         }
         r.conflict_log.push(Conflict {
+            id: sha256_hex(framed([
+                "bloodstack-sync/conflict/v1-legacy", c.key.clone(),
+                c.existing_node.clone(), c.incoming_node.clone(),
+                "${c.lamport}",
+            ])),
             key: c.key.clone(),
             existing_value: c.existing_value.clone(),
             existing_deleted: c.existing_deleted,
             existing_node: c.existing_node.clone(),
+            existing_op_id: "",
+            existing_seq: 0,
+            existing_lamport: 0,
+            existing_clock: "",
             incoming_value: c.incoming_value.clone(),
             incoming_deleted: c.incoming_deleted,
             incoming_node: c.incoming_node.clone(),
+            incoming_op_id: "",
+            incoming_seq: 0,
+            incoming_lamport: 0,
+            incoming_clock: "",
             winner_node: c.winner_node.clone(),
+            winner_op_id: "",
             lamport: c.lamport,
+            resolved: false,
+            resolved_by: "",
         })
     }
-    r.outbox = Vec.new<Op>()
-    for id in wire.outbox_ids {
-        let queued = false
-        for q in r.outbox {
-            if q.id == id { queued = true }
-        }
-        if queued { continue }
-        let found = false
-        for op in r.log {
-            if op.id == id {
-                found = true
-                r.outbox.push(op.clone())
-            }
-        }
-        if !found { return .Err("outbox id not in state log: ${id}") }
+    r.rebuild_conflict_indexes()
+    let outbox = r.restore_outbox(wire.outbox_ids)
+    if outbox is .Err(_) {
+        return .Err(match outbox { .Err(m) => m, .Ok(_) => "bad outbox" })
     }
     r.online = wire.online
     .Ok(r)
 }
 
-// ---------- file wrappers ----------
-
-// Store export_state() at `path`, replacing any previous state file.
-pub fn Replica.save(r: Replica, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(path, r.export_state())?
+@derive(std.Json)
+priv struct SignedStateWire {
+    v: u64,
+    public_key: str,
+    signature: str,
+    state: str,
 }
 
-// Load a replica previously written by save(). A state file that is not
-// valid sync JSON is reported as Malformed.
-pub fn Replica.load(path: str) -> Replica needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let text = std.sys.Fs.read_text(path)?
-    match Replica.import_state(text) {
-        .Ok(r) => r,
-        .Err(_) => fail std.Malformed { at: 0 },
+// Signed state export: Ed25519 over the checksummed v2 envelope, for
+// state files whose authorship (including recorded acks/membership)
+// must be verified on import.
+pub fn Replica.export_state_signed(r: Replica, seed: Vec<u8>) -> Result<str, str> {
+    let public_key = signing_public_key(seed)
+    if public_key is .Err(_) {
+        return .Err(match public_key { .Err(m) => m, .Ok(_) => "bad seed" })
     }
+    let state = r.export_state()
+    let signature = sign_text(seed, "bloodstack-sync/signed-state/v1", state)
+    if signature is .Err(_) {
+        return .Err(match signature { .Err(m) => m, .Ok(_) => "bad seed" })
+    }
+    .Ok(std.json.encode<SignedStateWire>(SignedStateWire {
+        v: 1,
+        public_key: match public_key { .Ok(v) => v, .Err(_) => "" },
+        signature: match signature { .Ok(v) => v, .Err(_) => "" },
+        state: state,
+    }))
+}
+
+// Import a signed state with freshness and identity binding:
+// the state must belong to `expected_node` and its frontier must
+// dominate `known_frontier` (typically the current replica's
+// clock() before replacement). A replayed older signed state --
+// valid signature, stale contents -- is rejected instead of
+// silently rolling back deletes, seq, and acks. Plain
+// import_state_signed checks authorship only, not freshness.
+// Frontier dominance alone does NOT cover operations held ahead
+// of a frontier gap (their seq is past the contiguous frontier):
+// a state signed before such an operation arrived dominates the
+// known frontier yet rolls it back. When replacing a live
+// replica, prefer import_state_signed_fresh_seen, which also
+// binds the effective id, lamport, and exact seen ranges.
+pub fn Replica.import_state_signed_fresh(text: str, trusted_public_key_hex: str, expected_node: str, known_frontier: VectorClock) -> Result<Replica, str> {
+    if known_frontier.entries.len() > max_clock_entries() {
+        return .Err("known frontier has too many entries")
+    }
+    for e in known_frontier.entries {
+        if !is_valid_node_id(e.node) || e.count > max_clock_count() {
+            return .Err("bad known frontier entry: ${e.node}=${e.count}")
+        }
+    }
+    let imported = Replica.import_state_signed(text, trusted_public_key_hex)
+    if imported is .Err(_) {
+        return .Err(match imported { .Err(m) => m, .Ok(_) => "bad signed state" })
+    }
+    let r = match imported { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    if r.node_id() != expected_node {
+        return .Err("signed state node ${r.node_id()} does not match expected node ${expected_node}")
+    }
+    if !r.clock().dominates(known_frontier) {
+        return .Err("signed state frontier ${r.clock().encode()} does not dominate known frontier ${known_frontier.encode()}; stale or rolled-back state")
+    }
+    .Ok(r)
+}
+
+// True when merged `have` ranges cover every merged `want` range.
+priv fn ranges_cover(have: Vec<SeenRange>, want: Vec<SeenRange>) -> bool {
+    let have_merged = merge_ranges(have)
+    let want_merged = merge_ranges(want)
+    let j: u64 = 0
+    for range in want_merged {
+        loop {
+            if j >= have_merged.len() { break }
+            let cand = have_merged[j].clone()
+            if cand.node < range.node
+                || (cand.node == range.node && cand.hi < range.lo) {
+                j = j + 1
+                continue
+            }
+            break
+        }
+        if j >= have_merged.len() { return false }
+        let cand = have_merged[j].clone()
+        if cand.node != range.node || cand.lo > range.lo || cand.hi < range.hi {
+            return false
+        }
+    }
+    true
+}
+
+// import_state_signed_fresh plus exact-holdings binding, for
+// replacing a live replica: the imported state must also carry
+// the expected effective id (epoch/incarnation, not just the base
+// node), a lamport at least `known_lamport`, and seen ranges
+// covering `known_seen_ranges` (typically the current replica's
+// effective_id() / lamport_now() / seen_ranges()). This rejects
+// rollbacks that frontier dominance cannot see: operations held
+// ahead of a gap, a rotated incarnation swapped for its parent,
+// and lamport regression with an equal frontier.
+pub fn Replica.import_state_signed_fresh_seen(text: str, trusted_public_key_hex: str, expected_node: str, expected_effective: str, known_frontier: VectorClock, known_seen_ranges: Vec<SeenRange>, known_lamport: u64) -> Result<Replica, str> {
+    if !is_valid_node_id(expected_effective) {
+        return .Err("bad expected effective id: ${expected_effective}")
+    }
+    if known_lamport > max_lamport() {
+        return .Err("known lamport too large: ${known_lamport}")
+    }
+    if known_seen_ranges.len() > max_seen_ranges() {
+        return .Err("known seen ranges too many: ${known_seen_ranges.len()}")
+    }
+    for range in known_seen_ranges {
+        if !is_valid_node_id(range.node)
+            || range.lo == 0 || range.lo > range.hi
+            || range.hi > max_op_seq() {
+            return .Err("bad known seen range for node: ${range.node}")
+        }
+    }
+    let imported = Replica.import_state_signed_fresh(
+        text, trusted_public_key_hex, expected_node, known_frontier)
+    if imported is .Err(_) {
+        return .Err(match imported { .Err(m) => m, .Ok(_) => "bad signed state" })
+    }
+    let r = match imported { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    if r.effective_id() != expected_effective {
+        return .Err("signed state effective id ${r.effective_id()} does not match expected ${expected_effective}")
+    }
+    if r.lamport_now() < known_lamport {
+        return .Err("signed state lamport ${r.lamport_now()} is behind known lamport ${known_lamport}; stale or rolled-back state")
+    }
+    if !ranges_cover(r.seen_ranges(), known_seen_ranges) {
+        return .Err("signed state seen ranges do not cover known holdings; stale or rolled-back state")
+    }
+    .Ok(r)
+}
+
+pub fn Replica.import_state_signed(text: str, trusted_public_key_hex: str) -> Result<Replica, str> {
+    if text.len() > max_state_bytes() {
+        return .Err("signed state document too large: ${text.len()} bytes")
+    }
+    let wire = try { std.json.decode<SignedStateWire>(text)? } catch { _ => return .Err("signed state is not valid sync JSON") }
+    if wire.v != 1 { return .Err("unsupported signed state version: ${wire.v}") }
+    if wire.public_key != trusted_public_key_hex {
+        return .Err("state public key does not match trusted key")
+    }
+    if !verify_text(wire.public_key, wire.signature,
+        "bloodstack-sync/signed-state/v1", wire.state) {
+        return .Err("signed state signature verification failed")
+    }
+    // Signed state is always the checksummed envelope
+    // export_state_signed wrote; a signed legacy v1 document is a
+    // downgrade, not a state.
+    Replica.import_state_strict(wire.state)
+}
+
+// ---------- chunked state export / import ----------
+//
+// export_state() emits a document of any size, but the
+// single-document import caps at max_state_bytes() (64 MiB), so a
+// large state could be exported and never imported again. The
+// chunked form splits the exact export_state() text into bounded
+// JSON chunk documents that can move over any transport and be
+// reassembled in any order. Every chunk carries the whole-state
+// SHA-256, its own chunk SHA-256, and the manifest (total chunks,
+// total bytes, chunk size); import checks every bound before
+// joining, verifies both checksums before parsing, and then runs
+// the same strict envelope import as import_state_strict, with
+// the reassembled cap raised to max_chunked_state_bytes().
+// Unsigned chunks prove integrity, not authorship (same trust as
+// import_state); the signed form additionally binds the manifest
+// to a trusted Ed25519 key and the signer's effective id.
+
+@derive(std.Json)
+priv struct StateChunkWire {
+    v: u64,
+    index: u64,
+    total: u64,
+    total_bytes: u64,
+    chunk_bytes: u64,
+    state_checksum: str,
+    chunk_checksum: str,
+    signer: str,
+    public_key: str,
+    signature: str,
+    data: str,
+}
+
+priv fn state_chunk_manifest(total: u64, total_bytes: u64, chunk_bytes: u64, state_checksum: str, signer: str) -> str {
+    framed([
+        "bloodstack-sync/state-chunks/v1", signer.clone(),
+        "${total}", "${total_bytes}", "${chunk_bytes}",
+        state_checksum.clone(),
+    ])
+}
+
+priv fn Replica.export_state_chunks_inner(r: Replica, chunk_bytes: u64, seed: Vec<u8>, signed: bool) -> Result<Vec<str>, str> {
+    if chunk_bytes < 1024 || chunk_bytes > max_state_chunk_bytes() {
+        return .Err("state chunk size ${chunk_bytes} outside 1024..${max_state_chunk_bytes()}")
+    }
+    let state = r.export_state()
+    if state.len() > max_chunked_state_bytes() {
+        return .Err("state encodes to ${state.len()} bytes, past max_chunked_state_bytes ${max_chunked_state_bytes()}; prune the log or bootstrap a fresh replica")
+    }
+    // Slice on char boundaries so every chunk is valid text; a
+    // non-final chunk is therefore chunk_bytes-3..chunk_bytes long.
+    let datas = Vec.new<str>()
+    let start: u64 = 0
+    loop {
+        if start >= state.len() { break }
+        let want = start + chunk_bytes
+        let end = if want >= state.len() {
+            state.len()
+        } else {
+            state.floor_char_boundary(want)
+        }
+        if end <= start {
+            return .Err("state chunking made no progress at byte ${start}")
+        }
+        datas.push(state[start..end].clone())
+        start = end
+    }
+    if datas.len() > max_state_chunks() {
+        return .Err("state needs ${datas.len()} chunks, past max_state_chunks ${max_state_chunks()}; use a larger chunk size")
+    }
+    let state_checksum = sha256_hex(state)
+    let signer = if signed { r.effective_id() } else { "" }
+    let public_key = ""
+    let signature = ""
+    if signed {
+        let pk = signing_public_key(seed)
+        if pk is .Err(_) {
+            return .Err(match pk { .Err(m) => m, .Ok(_) => "bad seed" })
+        }
+        public_key = match pk { .Ok(v) => v, .Err(_) => "" }
+        let manifest = state_chunk_manifest(
+            datas.len(), state.len(), chunk_bytes,
+            state_checksum, signer)
+        let sig = sign_text(seed, "bloodstack-sync/signed-state-chunks/v1", manifest)
+        if sig is .Err(_) {
+            return .Err(match sig { .Err(m) => m, .Ok(_) => "bad seed" })
+        }
+        signature = match sig { .Ok(v) => v, .Err(_) => "" }
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= datas.len() { break }
+        let doc = std.json.encode<StateChunkWire>(StateChunkWire {
+            v: 1,
+            index: i,
+            total: datas.len(),
+            total_bytes: state.len(),
+            chunk_bytes: chunk_bytes,
+            state_checksum: state_checksum.clone(),
+            chunk_checksum: sha256_hex(datas[i]),
+            signer: signer.clone(),
+            public_key: public_key.clone(),
+            signature: signature.clone(),
+            data: datas[i].clone(),
+        })
+        if doc.len() > max_state_chunk_doc_bytes() {
+            return .Err("state chunk ${i} encodes to ${doc.len()} bytes, past max_state_chunk_doc_bytes; use a smaller chunk size")
+        }
+        out.push(doc)
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+// Chunked export_state() with an explicit chunk size (data bytes
+// per chunk, 1024..max_state_chunk_bytes()).
+pub fn Replica.export_state_chunks(r: Replica, chunk_bytes: u64) -> Result<Vec<str>, str> {
+    r.export_state_chunks_inner(chunk_bytes, Vec.new<u8>(), false)
+}
+
+// Chunked export_state() at default_state_chunk_bytes().
+pub fn Replica.export_state_chunked(r: Replica) -> Result<Vec<str>, str> {
+    r.export_state_chunks(default_state_chunk_bytes())
+}
+
+// Signed chunked export: the manifest (chunk count, total bytes,
+// chunk size, whole-state checksum, signer effective id) is
+// Ed25519-signed, so a substituted chunk set fails verification
+// even with recomputed checksums.
+pub fn Replica.export_state_chunks_signed(r: Replica, seed: Vec<u8>, chunk_bytes: u64) -> Result<Vec<str>, str> {
+    r.export_state_chunks_inner(chunk_bytes, seed, true)
+}
+
+pub fn Replica.export_state_chunked_signed(r: Replica, seed: Vec<u8>) -> Result<Vec<str>, str> {
+    r.export_state_chunks_signed(seed, default_state_chunk_bytes())
+}
+
+// Reassemble and verify a chunk set. Returns (state text, signer).
+// require_signed rejects unsigned chunks; the unsigned path
+// rejects signed chunks rather than silently ignoring their
+// signature (no auth downgrade by calling the wrong import).
+priv fn reassemble_state_chunks(chunks: Vec<str>, require_signed: bool, trusted_public_key_hex: str) -> Result<(str, str), str> {
+    if chunks.is_empty() {
+        return .Err("no state chunks")
+    }
+    if chunks.len() > max_state_chunks() {
+        return .Err("too many state chunks: ${chunks.len()}")
+    }
+    let total: u64 = 0
+    let total_bytes: u64 = 0
+    let chunk_bytes: u64 = 0
+    let state_checksum = ""
+    let signer = ""
+    let public_key = ""
+    let signature = ""
+    let slots = Vec.new<str>()
+    let seen = Vec.new<bool>()
+    for text in chunks {
+        if text.len() > max_state_chunk_doc_bytes() {
+            return .Err("state chunk document too large: ${text.len()} bytes")
+        }
+        let wire = try { std.json.decode<StateChunkWire>(text)? } catch { _ => return .Err("state chunk is not valid sync JSON") }
+        if wire.v != 1 {
+            return .Err("unsupported state chunk version: ${wire.v}")
+        }
+        if wire.total == 0 || wire.total > max_state_chunks()
+            || wire.index >= wire.total {
+            return .Err("bad state chunk index/total: ${wire.index}/${wire.total}")
+        }
+        if wire.total_bytes == 0
+            || wire.total_bytes > max_chunked_state_bytes() {
+            return .Err("chunked state total ${wire.total_bytes} bytes is outside the bound")
+        }
+        if wire.chunk_bytes < 1024
+            || wire.chunk_bytes > max_state_chunk_bytes() {
+            return .Err("bad state chunk size: ${wire.chunk_bytes}")
+        }
+        if !is_hex64(wire.state_checksum)
+            || !is_hex64(wire.chunk_checksum) {
+            return .Err("state chunk checksum is not sha256 hex")
+        }
+        if wire.data.is_empty() || wire.data.len() > wire.chunk_bytes {
+            return .Err("state chunk ${wire.index} data length ${wire.data.len()} outside its chunk size")
+        }
+        if wire.index + 1 < wire.total
+            && wire.data.len() + 3 < wire.chunk_bytes {
+            return .Err("non-final state chunk ${wire.index} is short: ${wire.data.len()} bytes")
+        }
+        if sha256_hex(wire.data) != wire.chunk_checksum {
+            return .Err("state chunk ${wire.index} checksum mismatch")
+        }
+        if total == 0 {
+            total = wire.total
+            total_bytes = wire.total_bytes
+            chunk_bytes = wire.chunk_bytes
+            state_checksum = wire.state_checksum.clone()
+            signer = wire.signer.clone()
+            public_key = wire.public_key.clone()
+            signature = wire.signature.clone()
+            let i: u64 = 0
+            loop {
+                if i >= total { break }
+                slots.push("")
+                seen.push(false)
+                i = i + 1
+            }
+        } else if wire.total != total
+            || wire.total_bytes != total_bytes
+            || wire.chunk_bytes != chunk_bytes
+            || wire.state_checksum != state_checksum
+            || wire.signer != signer
+            || wire.public_key != public_key
+            || wire.signature != signature {
+            return .Err("state chunks disagree on the transfer manifest")
+        }
+        if seen[wire.index] {
+            return .Err("duplicate state chunk index: ${wire.index}")
+        }
+        seen[wire.index] = true
+        slots[wire.index] = wire.data.clone()
+    }
+    if chunks.len() != total {
+        return .Err("state chunk set has ${chunks.len()} of ${total} chunks")
+    }
+    if require_signed {
+        if signer.is_empty() || !is_valid_node_id(signer) {
+            return .Err("signed state chunks name no valid signer")
+        }
+        if public_key != trusted_public_key_hex
+            || !is_hex64(public_key) {
+            return .Err("state chunk public key does not match trusted key")
+        }
+        let manifest = state_chunk_manifest(
+            total, total_bytes, chunk_bytes, state_checksum, signer)
+        if !verify_text(public_key, signature,
+            "bloodstack-sync/signed-state-chunks/v1", manifest) {
+            return .Err("signed state chunk manifest verification failed")
+        }
+    } else if !signer.is_empty() || !public_key.is_empty()
+        || !signature.is_empty() {
+        return .Err("state chunks are signed; use import_state_chunks_signed")
+    }
+    let joined_len: u64 = 0
+    for data in slots { joined_len = joined_len + data.len() }
+    if joined_len != total_bytes {
+        return .Err("reassembled state is ${joined_len} bytes, manifest says ${total_bytes}")
+    }
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    for data in slots { buf.push_str(data) }
+    let state = try { buf.to_str()? } catch { _ => return .Err("reassembled state is not valid UTF-8") }
+    if sha256_hex(state) != state_checksum {
+        return .Err("reassembled state checksum mismatch")
+    }
+    .Ok((state, signer))
+}
+
+// Import a chunked state (any chunk order). Integrity-checked
+// only, like import_state; use the signed form for authorship.
+pub fn Replica.import_state_chunks(chunks: Vec<str>) -> Result<Replica, str> {
+    let reassembled = reassemble_state_chunks(chunks, false, "")
+    if reassembled is .Err(_) {
+        return .Err(match reassembled { .Err(m) => m, .Ok(_) => "bad state chunks" })
+    }
+    let parts = match reassembled {
+        .Ok(v) => v,
+        .Err(_) => ("", ""),
+    }
+    Replica.import_state_strict_with_limit(parts.0, max_chunked_state_bytes())
+}
+
+// Import signed chunks against a trusted public key. The signer
+// named in the signed manifest must be the imported replica's
+// effective id, binding the state to its author identity.
+pub fn Replica.import_state_chunks_signed(chunks: Vec<str>, trusted_public_key_hex: str) -> Result<Replica, str> {
+    let reassembled = reassemble_state_chunks(chunks, true, trusted_public_key_hex)
+    if reassembled is .Err(_) {
+        return .Err(match reassembled { .Err(m) => m, .Ok(_) => "bad state chunks" })
+    }
+    let parts = match reassembled {
+        .Ok(v) => v,
+        .Err(_) => ("", ""),
+    }
+    let imported = Replica.import_state_strict_with_limit(parts.0, max_chunked_state_bytes())
+    if imported is .Err(_) {
+        return .Err(match imported { .Err(m) => m, .Ok(_) => "bad chunked state" })
+    }
+    let r = match imported { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    if r.effective_id() != parts.1 {
+        return .Err("signed state chunk signer ${parts.1} does not match state effective id ${r.effective_id()}")
+    }
+    .Ok(r)
+}
+
+// Signed chunked import with freshness and identity binding, the
+// chunked form of import_state_signed_fresh: a replayed older
+// signed chunk set is rejected instead of rolling state back.
+pub fn Replica.import_state_chunks_signed_fresh(chunks: Vec<str>, trusted_public_key_hex: str, expected_node: str, known_frontier: VectorClock) -> Result<Replica, str> {
+    if known_frontier.entries.len() > max_clock_entries() {
+        return .Err("known frontier has too many entries")
+    }
+    for e in known_frontier.entries {
+        if !is_valid_node_id(e.node) || e.count > max_clock_count() {
+            return .Err("bad known frontier entry: ${e.node}=${e.count}")
+        }
+    }
+    let imported = Replica.import_state_chunks_signed(chunks, trusted_public_key_hex)
+    if imported is .Err(_) {
+        return .Err(match imported { .Err(m) => m, .Ok(_) => "bad signed state chunks" })
+    }
+    let r = match imported { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    if r.node_id() != expected_node {
+        return .Err("signed chunked state node ${r.node_id()} does not match expected node ${expected_node}")
+    }
+    if !r.clock().dominates(known_frontier) {
+        return .Err("signed chunked state frontier ${r.clock().encode()} does not dominate known frontier ${known_frontier.encode()}; stale or rolled-back state")
+    }
+    .Ok(r)
+}
+
+// ---------- file wrappers ----------
+
+// Store export_state() at `path` atomically (write_atomic: temp file
+// plus rename, so a crash mid-save leaves the old or the new state,
+// never a torn file), keeping the previous generation at
+// "<path>.bak" when one exists. The v2 checksum inside the document
+// detects any corruption that does occur.
+priv fn state_envelope_checksum_valid(text: str) -> bool {
+    let envelope = try { std.json.decode<StateEnvelopeWire>(text)? } catch { _ => return false }
+    envelope.v == 2 && is_hex64(envelope.checksum)
+        && sha256_hex(envelope.state) == envelope.checksum
+}
+
+pub fn Replica.save(r: Replica, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let previous = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    // Only a checksum-valid previous generation becomes the backup:
+    // copying a corrupt/torn main file over "<path>.bak" would
+    // destroy the last recoverable generation (the exact sequence
+    // after a recovery load + save).
+    if !previous.is_empty() && state_envelope_checksum_valid(previous) {
+        std.sys.Fs.write_atomic("${path}.bak", std.bytes.of_str(previous))?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(r.export_state()))?
+}
+
+// Load a replica previously written by save(), reporting whether the
+// backup generation was used. The main file is tried first; if it is
+// missing or fails checksum/import validation, "<path>.bak" is
+// tried and `recovered` is true. If neither loads, the main file's
+// error surfaces (IoError when unreadable, Malformed when invalid).
+pub fn Replica.load_with_recovery(path: str) -> (Replica, bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let main_text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if !main_text.is_empty() {
+        let imported = Replica.import_state_strict(main_text)
+        if imported is .Ok(_) {
+            return (match imported { .Ok(r) => r, .Err(_) => Replica.new("node-z") }, false)
+        }
+    }
+    let backup_text = try { std.sys.Fs.read_text("${path}.bak")? } catch { _ => "" }
+    if !backup_text.is_empty() {
+        let imported = Replica.import_state_strict(backup_text)
+        if imported is .Ok(_) {
+            return (match imported { .Ok(r) => r, .Err(_) => Replica.new("node-z") }, true)
+        }
+    }
+    if main_text.is_empty() && backup_text.is_empty() {
+        // Neither file readable: surface the IO error for `path`.
+        let _ = std.sys.Fs.read_text(path)?
+    }
+    fail std.Malformed { at: 0 }
+}
+
+// Load a replica previously written by save(). Falls back to the
+// "<path>.bak" generation when the main file is corrupt. Recovery
+// rolls the replica back to that generation: operations minted
+// after it may already have reached peers, so writing under the
+// same identity would reuse seq numbers and fork. load() therefore
+// rotates the epoch automatically when recovery happened (the
+// effective id changes; re-declare membership / trusted keys), and
+// fails Malformed when rotation is impossible. Use
+// load_with_recovery to inspect the rolled-back state first and
+// choose rotate_epoch() versus healing by sync before writing.
+pub fn Replica.load(path: str) -> Replica needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let loaded = Replica.load_with_recovery(path)?
+    let replica = loaded.0
+    if loaded.1 {
+        let rotated = replica.rotate_epoch()
+        if rotated is .Err(_) {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    replica
 }
