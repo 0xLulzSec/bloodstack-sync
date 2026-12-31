@@ -3,7 +3,9 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## Unreleased
+## [Unreleased]
+
+## [0.1.0] - 2026-12-31
 
 - External audit (2026-12-31) regression pins: the distinct-
   author bound reserves a clock slot for the local replica, so
@@ -239,8 +241,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
-
-## [0.1.0] - 2026-12-31
 
 ### Added
 
