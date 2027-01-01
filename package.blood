@@ -1,7 +1,7 @@
 /// Local-first sync engine in pure Blood: operation log, vector and Lamport clocks, last-writer-wins with tombstones, offline outbox, conflict detection, and a JSON sync protocol.
 Package {
     name: "bloodstack_sync"
-    version: "0.1.0"
+    version: "0.1.2"
     caps: []
     deps: []
 }

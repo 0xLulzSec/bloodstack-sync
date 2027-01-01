@@ -5,13 +5,51 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- Integration of main `42662fd` (v0.1.1 NOTICE, v0.1.2 / Blood
+  0.0.29) into `hardening/qc-pass`: package/examples 0.1.2,
+  workspace toolchain and CI installer Blood 0.0.29 (CI hardening
+  pins retained), NOTICE carried over. Main's restored-clone gap
+  semantics restored with a bounded own-id adoption window
+  (`max_own_seq_gap()`, 16384): the main test "own operations
+  ahead of a gap continue seq without frontier jump" passes
+  verbatim again, while a crafted own-id jump at the full gap
+  bound stays rejected (SYNC-01). 1 new boundary test (107
+  total); per-field merge and sealed envelope unchanged.
+
+
+- Honest-limit lane: per-field document merge and sealed transport
+  envelope, 9 new tests (106 total).
+  - Per-field registers (`try_put_field` / `try_delete_field` /
+    `try_delete_document` / `get_field` / `document_fields` /
+    `document_names`): concurrent edits to different fields of one
+    document merge without loss or conflict; same-field edits keep
+    LWW + conflict + resolution. Fields are operations under the
+    canonical reserved key `bloodstack-sync/field/v1/...`, inheriting
+    validation, GC, delta, signing, and persistence. Breaking:
+    plain keys under that prefix are reserved — plain put/delete
+    reject them and `validate_op` rejects non-canonical reserved
+    keys and marker Puts on every entry path. Document delete is a
+    marker tombstone with stamp-order visibility (compacted marker
+    summaries still hide older fields).
+  - Sealed envelope (`encryption_public_key` /
+    `encode_sealed_batch` / `decode_sealed_batch` /
+    `apply_sealed_batch(_atomic)` / `make_sealed_batches` /
+    `make_sealed_delta_batches_ranges`): ephemeral X25519 +
+    HKDF-SHA256 + ChaCha20-Poly1305 over the signed-batch JSON with
+    an outer Ed25519 signature, verified fail-closed (size, version,
+    algorithm, identities, unique trusted key, canonical hex,
+    signature, shared secret, AEAD, inner authorship) with no state
+    change on tamper. Caller supplies fresh CSPRNG ephemeral/nonce
+    per envelope; reuse inside one sender call is refused.
+
 - Audit 2026-12-31 fixes (SYNC-01/05/07 + membership Sybil):
-  live apply rejects an own-effective-id operation ahead of the
-  next contiguous seq instead of adopting its seq counter (one
+  live apply bounds own-effective-id gap adoption to
+  `max_own_seq_gap()` missing predecessors past the frontier
+  instead of adopting a claimed seq counter unbounded (one
   crafted op at the gap bound previously bricked local writes
-  permanently; rejected retryably, predecessors heal it via
-  delta) — this reverses the previous clone-adopts-gap-seq
-  behavior and its test. `decode_batch_partial` /
+  permanently; past the window it is rejected retryably and
+  predecessors heal it via delta, while a restored clone inside
+  the window still continues seq without a frontier jump). `decode_batch_partial` /
   `PartialBatch` skip-and-count individually invalid wire
   operations so one poison op cannot head-of-line block a batch
   (strict `decode_batch` unchanged for signed batches).
@@ -254,6 +292,19 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
+
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.1] - 2027-01-01
+
+### Added
+
+- NOTICE file with copyright and license attribution, added after the v0.1.0 tag; patch release so the tagged tree carries it.
+
 
 ## [0.1.0] - 2026-12-31
 

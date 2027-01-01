@@ -8,19 +8,20 @@ merge deterministically, so replicas that have seen the same operations
 converge on the same state in any arrival order.
 
 No FFI and no dependencies. The package owns no socket: sync batches
-are JSON documents the caller moves over whatever transport it prefers,
-and replica state exports as one JSON document the caller can store
-wherever it prefers.
+are JSON documents the caller moves over whatever transport it prefers
+— unsigned, Ed25519-signed, or sealed (encrypted and signed, see
+below) — and replica state exports as one JSON document the caller
+can store wherever it prefers.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.1.2), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_sync", source: .Path { path: "../bloodstack-sync" }, caps: [] }
 ```
 
-Requires Blood toolchain 0.0.28.
+Requires Blood toolchain 0.0.29.
 
 ## Quick start
 
@@ -110,12 +111,18 @@ never depends on.
   drift and seq gap relative to the receiving replica, so one crafted
   operation cannot claim another node's frontier, win every key
   forever, or exhaust the local seq/lamport counters. An operation
-  authored under the receiving replica's own effective id is
-  accepted live only as the next contiguous seq: adopting a
-  claimed own-id seq ahead of a gap would let one crafted
-  operation jump the local counter past every fresh peer's gap
-  bound and brick local writes, so it is rejected retryably and
-  applies once its predecessors arrive (delta sync offers them).
+  authored under the receiving replica's own effective id ahead
+  of a gap is adopted within a bounded window
+  (`max_own_seq_gap()`, 16384 missing predecessors past the
+  frontier): a restored clone receiving its own seq 5 first
+  continues minting at seq 6 while the frontier stays at 0, but
+  adopting a claimed own-id seq at the full gap bound would let
+  one crafted operation jump the local counter past every fresh
+  peer's gap bound and brick local writes, so a larger jump is
+  rejected retryably and applies once its predecessors arrive
+  (delta sync offers them). The window is frontier-anchored, so
+  repeated crafted own-id operations cannot ratchet the counter
+  past it.
   An operation's
   clock snapshot and a batch's header clock are never merged into the
   local frontier — only operations actually held advance it. Invalid
@@ -269,6 +276,33 @@ operations, `exchange` counts the unservable pruned operations as
 rejected instead of silently reporting convergence; that peer must
 bootstrap from `export_state()`.
 
+## Per-field document merge
+
+A document is a set of independent per-field registers, not one
+whole-value register: `try_put_field(doc, field, value)` /
+`try_delete_field(doc, field)` / `get_field(doc, field)` /
+`document_fields(doc)` / `document_names()`. Concurrent edits to
+different fields of the same document both survive the merge with no
+conflict; only concurrent edits to the same field resolve by LWW and
+record a conflict, resolvable with `resolve_conflict` as usual. Each
+field is an ordinary operation under a canonical reserved key
+(`bloodstack-sync/field/v1/<doc len>:<doc>/<field len>:<field>`,
+`field_key` / `parse_field_key`), so field writes inherit validation,
+tombstones, GC summaries, delta sync, signing/sealing, and state
+export/import unchanged. Plain `put`/`delete` reject the reserved
+prefix, and `validate_op` rejects any non-canonical reserved key on
+every entry path, so application keys cannot collide with field
+registers. Document and field text may contain slashes, colons, and
+unicode; the encoded key must fit `max_key_bytes()`.
+
+`try_delete_document(doc)` writes one marker tombstone: fields at or
+below the marker stamp are hidden on every replica (a compacted
+marker's retained GC summary counts too), a concurrent field write
+wins or loses against the delete by the same total stamp order, and a
+field written after seeing the delete revives only that field. Inside
+one field value, merging is still whole-value LWW — there is no text
+or sequence CRDT.
+
 ## Signing and epochs
 
 Batches can be authenticated with Ed25519 (standard library crypto):
@@ -315,6 +349,26 @@ member's id but signed with another seed, fails closed with no
 state change. The unsigned `apply` / `apply_batch` /
 `encode_batch` paths remain for in-process or
 transport-authenticated use and are unauthenticated by design.
+
+Sealed envelopes add confidentiality on top of signing, still with no
+socket: `encryption_public_key(secret)` publishes a recipient's
+X25519 key, `encode_sealed_batch(batch, seed, recipient, enc_key,
+ephemeral_secret, nonce)` encrypts the exact signed-batch JSON with
+an ephemeral X25519 agreement + HKDF-SHA256 + ChaCha20-Poly1305 and
+signs the header and ciphertext with Ed25519 (encrypt-then-sign), and
+`decode_sealed_batch` / `apply_sealed_batch(_atomic)` verify size,
+version, algorithm, sender/recipient identity, a unique trusted
+sender key, canonical hex, the outer signature, the shared secret,
+and the AEAD tag — then the full inner signed-batch check — failing
+closed with no state change on any tamper. Sender helpers
+`make_sealed_batches` / `make_sealed_delta_batches_ranges` chunk like
+the signed forms and refuse a repeated ephemeral/nonce pair inside
+one call. The caller must supply fresh CSPRNG ephemeral secret and
+nonce per envelope and keep the recipient secret and signing seed in
+its own custody; a replayed envelope is idempotent at the operation
+layer but carries no freshness proof. The caller still moves the
+resulting JSON document over its own transport — the envelope is the
+encryption, not a socket.
 
 A replica restored or cloned to run as a second live incarnation must
 rotate before writing: seq restarts under a fresh effective id while
@@ -431,6 +485,12 @@ of truth.
 | `r.make_signed_batches(seed)` / `r.make_signed_delta_batches(clock, seed)` / `r.make_signed_delta_batches_ranges(ranges, seed)` | Signed-by-default sender helpers; foreign-authored delta operations error, nothing emitted. |
 | `r.apply_signed_batches(docs, trusted)` / `r.apply_signed_batches_atomic(docs, trusted)` / `r.apply_signed_op(op, sig, trusted)` | Signed-by-default receiver helpers; atomic form rolls the whole sequence back. |
 | `sign_op(op, seed)` / `verify_op_signature(op, pub, sig)` / `verify_op_signature_for(op, trusted, sig)` | Single-operation signatures; `_for` binds the trusted key to the author. |
+| `r.try_put_field(doc, field, value)` / `r.try_delete_field(doc, field)` / `r.try_delete_document(doc)` | Per-field document writes; different fields merge without loss, same field LWW + conflict. |
+| `r.get_field(doc, field)` / `r.field_entry(doc, field)` / `r.document_fields(doc)` / `r.document_names()` | Live field value, raw register, sorted live fields, documents with live fields. |
+| `field_key(doc, field)` / `parse_field_key(key)` / `is_field_key(key)` / `is_reserved_field_key(key)` | Canonical reserved field-key encoding and parsing. |
+| `encryption_public_key(secret)` / `encode_sealed_batch(batch, seed, recipient, enc_key, ephemeral, nonce)` / `decode_sealed_batch(text, recipient, secret, trusted)` | X25519 + HKDF + ChaCha20-Poly1305 + Ed25519 sealed envelope over the signed batch. |
+| `r.make_sealed_batches(seed, recipient, enc_key, ephemerals, nonces)` / `r.make_sealed_delta_batches_ranges(ranges, seed, recipient, enc_key, ephemerals, nonces)` | Sealed sender helpers; one fresh ephemeral/nonce per batch, reuse inside a call refused. |
+| `r.apply_sealed_batch(text, secret, trusted)` / `r.apply_sealed_batch_atomic(text, secret, trusted)` | Verify + decrypt + apply a sealed batch addressed to this replica; any tamper fails closed. |
 | `r.forks()` / `r.fork_count()` / `r.op_digest_of(id)` | Fork-equivocation evidence and held-operation digests. |
 | `r.conflicts()` / `r.open_conflicts()` / `r.resolve_conflict(id, value)` / `r.clear_conflicts()` | Conflict history with pair identity, open set, propagating resolution. |
 | `r.clock()` / `r.lamport_now()` / `r.node_id()` / `r.effective_id()` / `r.epoch()` | Clock snapshots and identity. |
@@ -448,7 +508,7 @@ of truth.
 | `VectorClock.new/tick/merge/compare/dominates/is_concurrent/encode/decode` | Vector clock operations. `compare` yields `Equal`/`Before`/`After`/`Concurrent`. |
 | `Lamport.new/tick/observe/now` | Lamport clock operations. |
 | `is_valid_node_id(node)` | Node-id shape check. |
-| `max_op_seq()` / `max_lamport()` / `max_key_bytes()` / `max_value_bytes()` / `max_lamport_drift()` / `max_seq_gap()` | Validation bounds. |
+| `max_op_seq()` / `max_lamport()` / `max_key_bytes()` / `max_value_bytes()` / `max_lamport_drift()` / `max_seq_gap()` / `max_own_seq_gap()` | Validation bounds. |
 
 ## Example
 
@@ -475,7 +535,7 @@ wire bytes=614
 blood test
 ```
 
-92 tests cover both clocks, the operation log, offline queue behavior,
+107 tests cover both clocks, the operation log, offline queue behavior,
 LWW ordering in both arrival orders, tombstones, conflict detection
 (put/put and delete/put), delta batches, frontier-gap healing (gap
 arrival, stepwise frontier, permuted delivery, dropped-operation
@@ -517,14 +577,29 @@ ack claims versus GC summary proof — plus residual r5 coverage:
 chunked (signed) state past 64 MiB with tamper/missing/duplicate/
 mixed-manifest rejection, signed-by-default spoof/relay rejection,
 closed-membership guarded prune anti-resurrection, and conflict-cap
-drop observability.
+drop observability — plus per-field document merge (concurrent
+different-field edits converge in any arrival order, same-field
+conflict resolution propagates, document tombstone stamp semantics,
+reserved-key canonical validation) and sealed-envelope coverage
+(plaintext absent from the wire, tamper matrix over ciphertext /
+signature / ephemeral key / nonce / sender / recipient / algorithm /
+version / hex canonicality / low-order key, wrong recipient secret
+and replica, untrusted and duplicate-trusted senders, cross-protocol
+confusion, weak/reused ephemeral inputs, relayed-authorship
+rejection), each asserting no state change on failure.
 
 ## Limits
 
-- One register per key with whole-value LWW. There is no per-field or
-  text merging: concurrent edits to the same key keep one whole value
-  and record the other as a conflict. Richer CRDT types are future
-  work, not part of this package yet.
+- One register per key with whole-value LWW, and one register per
+  document field (`try_put_field`): concurrent edits to different
+  fields merge without loss, concurrent edits to the same key or the
+  same field keep one whole value and record the other as a
+  conflict. There is no text/sequence merging inside a value, and no
+  nested-document type; richer CRDT types are future work. Document
+  and field names share the `max_key_bytes()` encoded-key bound, and
+  keys under the reserved `bloodstack-sync/field/v1/` prefix are no
+  longer plain application keys (non-canonical reserved keys are
+  rejected on every entry path).
 - The log and tombstones are bounded by causal-stability GC
   (`compact_stable` / `prune_log_stable`) only once membership is
   declared and members ack; a member that never acks blocks GC until
@@ -556,13 +631,18 @@ drop observability.
   likewise caps the final set including the auto-added local id
   at `max_members()` (1024). Larger deployments shard by replica
   set.
-- No transport or encryption. Unsigned batches are plain JSON and any
-  peer that can deliver one can write well-formed operations;
-  validation bounds the damage a crafted operation can do to clocks
-  and counters, but it is not authentication. Use the
-  signed-by-default helpers (`make_signed_delta_batches` /
-  `apply_signed_batches_atomic`) for authorship and
-  encrypt at the transport layer for confidentiality.
+- No socket transport: the caller moves JSON documents itself.
+  Unsigned batches are plain JSON and any peer that can deliver one
+  can write well-formed operations; validation bounds the damage a
+  crafted operation can do to clocks and counters, but it is not
+  authentication. Use the signed-by-default helpers for authorship
+  and the sealed helpers (`make_sealed_delta_batches_ranges` /
+  `apply_sealed_batch_atomic`) for confidentiality plus authorship.
+  Sealing is stateless: fresh CSPRNG ephemeral secret and nonce per
+  envelope and secret/seed custody are the caller's duty (reuse
+  inside one `make_sealed_*` call is refused; reuse across calls
+  cannot be detected), and a replayed envelope is idempotent at the
+  operation layer but carries no freshness proof.
 - Drift/gap bounds mean a peer more than `max_lamport_drift()` /
   `max_seq_gap()` (about one million) operations ahead must be caught
   up to in stages: far-ahead operations are rejected until redelivered

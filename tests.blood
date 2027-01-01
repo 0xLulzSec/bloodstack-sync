@@ -617,37 +617,28 @@ test "own node poison does not exhaust local seq or lamport" {
     assert r.frontier("node-a") == 1
 }
 
-test "own operations ahead of a gap are rejected until predecessors arrive" {
-    // Reversed for SYNC-01: this test previously asserted that a
-    // clone receiving its own seq 5 first adopts seq 5 and mints
-    // seq 6. An unsigned own-id claim is indistinguishable from a
-    // crafted one, and adopting it at the gap bound bricks local
-    // writes permanently, so own-id operations ahead of the next
-    // contiguous seq are now rejected retryably. Legitimate
-    // recovery is unaffected through delta sync, which offers the
-    // missing predecessors; once they land, the held-back
-    // operation applies and seq continues from it.
+test "own operations ahead of a gap continue seq without frontier jump" {
     let a = Replica.new("node-a")
     let op1 = a.put("k1", "v1")
     let op2 = a.put("k2", "v2")
     let op3 = a.put("k3", "v3")
     let op4 = a.put("k4", "v4")
     let op5 = a.put("k5", "v5")
+    // A restored clone of node-a receives its own seq 5 first.
     let clone = Replica.new("node-a")
-    assert clone.apply(op5) is .Rejected
-    assert clone.frontier("node-a") == 0
-    assert clone.log_len() == 0
-    for op in [op1, op2, op3, op4] {
-        assert clone.apply(op) is .Applied
-    }
     assert clone.apply(op5) is .Applied
-    assert clone.frontier("node-a") == 5
+    assert clone.frontier("node-a") == 0
     let op6 = clone.put("k6", "v6")
     assert op6.id == "node-a:6"
     assert op6.clock.contains("node-a=6")
+    assert clone.frontier("node-a") == 0
+    for op in [op1, op2, op3, op4] {
+        assert clone.apply(op) is .Applied
+    }
     assert clone.frontier("node-a") == 6
     assert clone.log_len() == 6
 }
+
 
 test "local write validation is explicit" {
     assert Replica.try_new("") is .Err(_)
@@ -1264,9 +1255,10 @@ test "fork equivocation is recorded and exchange detects it" {
     // A rejected own operation is not acked out of the outbox.
     // (This section previously minted the rejected operation by
     // adopting a crafted own-id seq=1048576 jump; that adoption is
-    // exactly the SYNC-01 brick and is now rejected -- see the
-    // own-id seq jump test below. The ack path is exercised here
-    // with a lamport-drift rejection instead.)
+    // exactly the SYNC-01 brick and is rejected past the bounded
+    // own-gap adoption window -- see the own-id seq jump tests
+    // below. The ack path is exercised here with a lamport-drift
+    // rejection instead.)
     let sender = Replica.new("node-a")
     let claimed = crafted("node-a", 1048576, 1048576, "x", "claimed", "node-a=1048576")
     assert sender.apply(claimed) is .Rejected
@@ -2484,15 +2476,53 @@ test "sync01 own-id seq jump cannot brick local writes" {
     let peer = Replica.new("node-b")
     assert peer.apply(own) is .Applied
     assert (peer.get("k") ?? "") == "mine"
-    // A smaller own-id jump is refused too, retryably: seq 3
-    // before seq 2 is rejected, then applies once seq 2 lands.
+    // A smaller own-id jump inside the adoption window keeps
+    // main's restored-clone semantics: seq 3 before seq 2 is
+    // adopted, the frontier does not jump the gap, and seq
+    // continues from the adopted counter once seq 2 lands.
     let third = crafted("victim", 3, 3, "k3", "v3", "victim=3")
-    assert victim.apply(third) is .Rejected
+    assert victim.apply(third) is .Applied
+    assert victim.frontier("victim") == 1
     let second = crafted("victim", 2, 2, "k2", "v2", "victim=2")
     assert victim.apply(second) is .Applied
-    assert victim.apply(third) is .Applied
+    assert victim.frontier("victim") == 3
     let next = victim.put("k4", "v4")
     assert next.id == "victim:4"
+}
+
+test "own gap adoption window is bounded and cannot brick" {
+    // One past the window on a fresh replica: rejected retryably
+    // with no state change, and local writes still mint seq 1.
+    let victim = Replica.new("victim")
+    let too_far = crafted("victim", max_own_seq_gap() + 2,
+        max_own_seq_gap() + 2, "k", "pwn",
+        "victim=${max_own_seq_gap() + 2}")
+    assert victim.apply_checked(too_far) is .Err(_)
+    assert victim.log_len() == 0
+    assert victim.frontier("victim") == 0
+    let own = victim.put("k", "mine")
+    assert own.id == "victim:1"
+    // Exactly at the window edge: adopted, frontier unmoved, and
+    // the next local write still lands inside a fresh peer's gap
+    // bound, so it applies there instead of bricking.
+    let clone = Replica.new("node-a")
+    let edge = crafted("node-a", max_own_seq_gap() + 1,
+        max_own_seq_gap() + 1, "k", "held",
+        "node-a=${max_own_seq_gap() + 1}")
+    assert clone.apply(edge) is .Applied
+    assert clone.frontier("node-a") == 0
+    let minted = clone.put("k2", "mine")
+    assert minted.seq == max_own_seq_gap() + 2
+    let peer = Replica.new("node-b")
+    assert peer.apply(minted) is .Applied
+    // The window is frontier-anchored: a second crafted jump past
+    // it cannot ratchet the adopted counter any further.
+    let ratchet = crafted("node-a", max_own_seq_gap() * 2 + 2,
+        max_own_seq_gap() * 2 + 2, "k3", "pwn",
+        "node-a=${max_own_seq_gap() * 2 + 2}")
+    assert clone.apply(ratchet) is .Rejected
+    assert clone.log_len() == 2
+    assert clone.frontier("node-a") == 0
 }
 
 test "sync05 poison op does not block partial batch decode" {
@@ -2617,4 +2647,358 @@ test "rumi declare members cap binds final set including local id" {
     }
     assert p.declare_members(fits) is .Ok(_)
     assert p.members().len() == 1024
+}
+
+priv fn hl_nonce() -> Vec<u8> {
+    let nonce = Vec.new<u8>()
+    let i: u8 = 0
+    loop {
+        if i >= 12 { break }
+        nonce.push(171 + i)
+        i = i + 1
+    }
+    nonce
+}
+
+// Flip the first hex digit after `marker` to a different hex digit.
+priv fn hl_flip_after(text: str, marker: str) -> str {
+    let start: u64 = 0
+    let found = false
+    loop {
+        if start + marker.len() > text.len() { break }
+        if text[start..start + marker.len()] == marker {
+            found = true
+            break
+        }
+        start = start + 1
+    }
+    assert found
+    let pos = start + marker.len()
+    let replacement = if text.byte(pos) == 48 { "1".clone() } else { "0".clone() }
+    "${text[0..pos]}${replacement}${text[pos + 1..text.len()]}"
+}
+
+test "per-field merge keeps concurrent edits to different fields" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    assert a.try_put_field("doc-1", "title", "from-a") is .Ok(_)
+    assert b.try_put_field("doc-1", "body", "from-b") is .Ok(_)
+    assert b.try_put_field("doc-1", "tags", "x,y") is .Ok(_)
+    let stats = exchange(mut a, mut b)
+    assert stats.rejected == 0
+    assert stats.conflicts == 0
+    for r in [a.clone(), b.clone()] {
+        assert (r.get_field("doc-1", "title") ?? "") == "from-a"
+        assert (r.get_field("doc-1", "body") ?? "") == "from-b"
+        assert (r.get_field("doc-1", "tags") ?? "") == "x,y"
+        assert r.document_fields("doc-1").len() == 3
+        assert r.document_fields("doc-1")[0].field == "body"
+        assert r.document_names().len() == 1
+        assert r.document_names()[0] == "doc-1"
+        assert r.open_conflict_count() == 0
+    }
+    // Arrival order does not matter: a third replica applying the
+    // same operations in reverse converges to the same document.
+    let c = Replica.new("node-c")
+    let ops = a.log_ops()
+    let i = ops.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let _ = c.apply(ops[i])
+    }
+    assert (c.get_field("doc-1", "title") ?? "") == "from-a"
+    assert (c.get_field("doc-1", "body") ?? "") == "from-b"
+    assert c.document_fields("doc-1").len() == 3
+}
+
+test "per-field same-field conflict resolves and propagates" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    assert a.try_put_field("doc", "title", "alpha") is .Ok(_)
+    assert b.try_put_field("doc", "title", "beta") is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    // Same deterministic winner on both sides, conflict recorded.
+    assert (a.get_field("doc", "title") ?? "") == (b.get_field("doc", "title") ?? "")
+    assert a.open_conflict_count() == 1
+    assert b.open_conflict_count() == 1
+    let conflict_id = a.open_conflicts()[0].id.clone()
+    assert a.resolve_conflict(conflict_id, .Some("merged")) is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    assert (a.get_field("doc", "title") ?? "") == "merged"
+    assert (b.get_field("doc", "title") ?? "") == "merged"
+    assert b.open_conflict_count() == 0
+}
+
+test "per-field delete and document tombstone semantics" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    assert a.try_put_field("doc", "x", "1") is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    // Concurrent with b's document delete: a's next write stamps
+    // (2,node-a) and loses to the marker (2,node-b); the write after
+    // that stamps lamport 3 and beats the marker.
+    assert b.try_delete_document("doc") is .Ok(_)
+    assert a.try_put_field("doc", "y", "2") is .Ok(_)
+    assert a.try_put_field("doc", "z", "3") is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    for r in [a.clone(), b.clone()] {
+        assert r.get_field("doc", "x") is .None
+        assert r.get_field("doc", "y") is .None
+        assert (r.get_field("doc", "z") ?? "") == "3"
+        assert r.document_fields("doc").len() == 1
+    }
+    // A field written after seeing the delete revives only itself.
+    assert b.try_put_field("doc", "x", "revived") is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    assert (a.get_field("doc", "x") ?? "") == "revived"
+    assert a.get_field("doc", "y") is .None
+    // Deleting one field leaves the others.
+    assert a.try_delete_field("doc", "z") is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    assert b.get_field("doc", "z") is .None
+    assert (b.get_field("doc", "x") ?? "") == "revived"
+    assert b.document_fields("doc").len() == 1
+}
+
+test "per-field keys are canonical, reserved, and validated" {
+    let key = field_key("a/b:c", "x/y:z")
+    assert key is .Ok(_)
+    let key_text = match key { .Ok(v) => v, .Err(_) => "" }
+    assert is_field_key(key_text)
+    assert is_reserved_field_key(key_text)
+    let parsed = parse_field_key(key_text)
+    assert parsed is .Some(_)
+    let ref = parsed ?? FieldRef { document: "", field: "" }
+    assert ref.document == "a/b:c"
+    assert ref.field == "x/y:z"
+    let unicode_key = field_key("dokumen-☃", "judul-é")
+    assert unicode_key is .Ok(_)
+    let unicode_ref = parse_field_key(match unicode_key { .Ok(v) => v, .Err(_) => "" }) ?? FieldRef { document: "", field: "" }
+    assert unicode_ref.document == "dokumen-☃"
+    assert unicode_ref.field == "judul-é"
+    assert field_key("", "f") is .Err(_)
+    assert field_key("doc", "") is .Err(_)
+    assert parse_field_key("plain-key") is .None
+    assert parse_field_key("bloodstack-sync/field/v1/03:doc/1:x") is .None
+    assert parse_field_key("bloodstack-sync/field/v1/3:doc/1:x/extra") is .None
+    assert parse_field_key("bloodstack-sync/field/v1/3:doc/0:") is .Some(_)
+    // Plain writes cannot enter the reserved namespace.
+    let a = Replica.new("node-a")
+    assert a.try_put(key_text, "forge") is .Err(_)
+    assert a.try_delete(key_text) is .Err(_)
+    assert a.put(key_text, "forge").seq == 0
+    assert a.log_len() == 0
+    // Crafted operations: malformed field key and marker Put are
+    // rejected on apply with no state change; marker Delete is valid.
+    assert a.try_put_field("doc", "title", "real") is .Ok(_)
+    let crafted = a.log_ops()[0].clone()
+    crafted.id = "node-x:1"
+    crafted.node = "node-x"
+    crafted.seq = 1
+    crafted.clock = "node-x=1"
+    crafted.key = "bloodstack-sync/field/v1/99:doc/1:x"
+    assert validate_op(crafted) is .Err(_)
+    let b = Replica.new("node-b")
+    assert b.apply(crafted) is .Rejected
+    assert b.log_len() == 0
+    crafted.key = "bloodstack-sync/field/v1/3:doc/0:"
+    crafted.kind = .Put
+    crafted.value = "forge"
+    assert validate_op(crafted) is .Err(_)
+    assert b.apply(crafted) is .Rejected
+    crafted.kind = .Delete
+    crafted.value = ""
+    assert validate_op(crafted) is .Ok(_)
+    // Oversized document/field cannot encode within the key bound.
+    let big = "d"
+    let i: u64 = 0
+    loop {
+        if i >= 10 { break }
+        big = "${big}${big}"
+        i = i + 1
+    }
+    assert field_key(big, "f") is .Err(_)
+    assert a.try_put_field(big, "f", "v") is .Err(_)
+}
+
+test "per-field state survives export and import" {
+    let a = Replica.new("node-a")
+    assert a.try_put_field("doc", "title", "kept") is .Ok(_)
+    assert a.try_put_field("doc", "body", "also kept") is .Ok(_)
+    assert a.try_delete_document("gone") is .Ok(_)
+    assert a.try_put_field("gone", "x", "hidden") is .Ok(_)
+    let restored = Replica.import_state(a.export_state())
+    assert restored is .Ok(_)
+    let r = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert (r.get_field("doc", "title") ?? "") == "kept"
+    assert r.document_fields("doc").len() == 2
+    // The field written after the document delete revives itself.
+    assert (r.get_field("gone", "x") ?? "") == "hidden"
+    assert r.document_names().len() == 2
+}
+
+test "sealed envelope round trip hides plaintext and applies" {
+    let seed = test_seed(1)
+    let recipient_secret = test_seed(201)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let enc_pub = match encryption_public_key(recipient_secret) { .Ok(v) => v, .Err(_) => "" }
+    assert enc_pub.len() == 64
+    assert encryption_public_key([0u8, 0, 0]) is .Err(_)
+    let zero_secret = Vec.new<u8>()
+    let zi: u64 = 0
+    loop {
+        if zi >= 32 { break }
+        zero_secret.push(0)
+        zi = zi + 1
+    }
+    assert encryption_public_key(zero_secret) is .Err(_)
+    let a = Replica.new("node-a")
+    assert a.try_put_field("doc", "title", "s3cr3t-value") is .Ok(_)
+    assert a.try_put("plain", "also-secret") is .Ok(_)
+    let sealed = encode_sealed_batch(a.make_batch(), seed, "node-b",
+        enc_pub, test_seed(55), hl_nonce())
+    assert sealed is .Ok(_)
+    let text = match sealed { .Ok(v) => v, .Err(_) => "" }
+    assert !text.contains("s3cr3t-value")
+    assert !text.contains("also-secret")
+    assert !text.contains("title")
+    let trust = Vec.new<TrustedKey>()
+    trust.push(TrustedKey { node: "node-a", public_key: pub_hex.clone() })
+    let decoded = decode_sealed_batch(text, "node-b", recipient_secret, trust)
+    assert decoded is .Ok(_)
+    assert (match decoded { .Ok(v) => v.ops.len(), .Err(_) => 0 }) == 2
+    let b = Replica.new("node-b")
+    assert b.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let applied = b.apply_sealed_batch_atomic(text, recipient_secret, trust)
+    assert applied is .Ok(_)
+    assert (b.get_field("doc", "title") ?? "") == "s3cr3t-value"
+    assert (b.get("plain") ?? "") == "also-secret"
+    assert b.acks().len() == 1
+    // Replay is idempotent: duplicates, no state change.
+    let replay = b.apply_sealed_batch(text, recipient_secret, trust)
+    assert replay is .Ok(_)
+    assert (match replay { .Ok(s) => s.duplicates, .Err(_) => 0 }) == 2
+    assert b.log_len() == 2
+}
+
+test "sealed envelope tampering fails closed with no state change" {
+    let seed = test_seed(1)
+    let recipient_secret = test_seed(201)
+    let pub_hex = match signing_public_key(seed) { .Ok(v) => v, .Err(_) => "" }
+    let enc_pub = match encryption_public_key(recipient_secret) { .Ok(v) => v, .Err(_) => "" }
+    let a = Replica.new("node-a")
+    assert a.try_put("k", "sealed-value") is .Ok(_)
+    let text = match encode_sealed_batch(a.make_batch(), seed, "node-b",
+        enc_pub, test_seed(55), hl_nonce()) { .Ok(v) => v, .Err(_) => "" }
+    assert !text.is_empty()
+    let trust = Vec.new<TrustedKey>()
+    trust.push(TrustedKey { node: "node-a", public_key: pub_hex.clone() })
+    let tampered = Vec.new<str>()
+    tampered.push(hl_flip_after(text, "\"ciphertext\":\""))
+    tampered.push(hl_flip_after(text, "\"signature\":\""))
+    tampered.push(hl_flip_after(text, "\"ephemeral_key\":\""))
+    tampered.push(hl_flip_after(text, "\"nonce\":\""))
+    tampered.push(text.replace("\"sender\":\"node-a\"", "\"sender\":\"node-x\""))
+    tampered.push(text.replace("\"recipient\":\"node-b\"", "\"recipient\":\"node-c\""))
+    tampered.push(text.replace("chacha20poly1305", "aes256gcm00000"))
+    tampered.push(text.replace("\"v\":1", "\"v\":2"))
+    tampered.push(text.replace("\"nonce\":\"ab", "\"nonce\":\"AB"))
+    let zero_key = "0000000000000000000000000000000000000000000000000000000000000000"
+    let eph_pub = match encryption_public_key(test_seed(55)) { .Ok(v) => v, .Err(_) => "" }
+    tampered.push(text.replace(eph_pub, zero_key))
+    for doc in tampered {
+        let b = Replica.new("node-b")
+        assert b.apply_sealed_batch_atomic(doc, recipient_secret, trust) is .Err(_)
+        assert b.log_len() == 0
+        assert b.get("k") is .None
+    }
+    // Wrong recipient secret, wrong recipient replica, untrusted and
+    // duplicate-trusted senders all fail closed.
+    let b = Replica.new("node-b")
+    assert b.apply_sealed_batch_atomic(text, test_seed(99), trust) is .Err(_)
+    assert b.log_len() == 0
+    let c = Replica.new("node-c")
+    assert c.apply_sealed_batch_atomic(text, recipient_secret, trust) is .Err(_)
+    assert c.log_len() == 0
+    assert b.apply_sealed_batch_atomic(text, recipient_secret, Vec.new<TrustedKey>()) is .Err(_)
+    let dup_trust = Vec.new<TrustedKey>()
+    dup_trust.push(TrustedKey { node: "node-a", public_key: pub_hex.clone() })
+    dup_trust.push(TrustedKey { node: "node-a", public_key: pub_hex.clone() })
+    assert b.apply_sealed_batch_atomic(text, recipient_secret, dup_trust) is .Err(_)
+    assert b.log_len() == 0
+    // Cross-protocol confusion: signed/unsigned documents are not
+    // sealed envelopes, and a sealed envelope is not a signed batch.
+    let signed = match encode_signed_batch(a.make_batch(), seed) { .Ok(v) => v, .Err(_) => "" }
+    assert b.apply_sealed_batch_atomic(signed, recipient_secret, trust) is .Err(_)
+    assert b.apply_sealed_batch_atomic(encode_batch(a.make_batch()), recipient_secret, trust) is .Err(_)
+    assert b.apply_signed_batch(text, trust) is .Err(_)
+    assert b.log_len() == 0
+    // Truncated and oversized documents are rejected whole.
+    assert b.apply_sealed_batch_atomic(text[0..text.len() - 20], recipient_secret, trust) is .Err(_)
+    assert decode_sealed_batch(text, "node-b", recipient_secret, trust) is .Ok(_)
+    assert b.log_len() == 0
+}
+
+test "sealed envelope encoding refuses weak or reused inputs" {
+    let seed = test_seed(1)
+    let recipient_secret = test_seed(201)
+    let enc_pub = match encryption_public_key(recipient_secret) { .Ok(v) => v, .Err(_) => "" }
+    let a = Replica.new("node-a")
+    assert a.try_put("k", "v") is .Ok(_)
+    let batch = a.make_batch()
+    let zero32 = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        zero32.push(0)
+        i = i + 1
+    }
+    assert encode_sealed_batch(batch, seed, "node-b", enc_pub, zero32, hl_nonce()) is .Err(_)
+    assert encode_sealed_batch(batch, seed, "node-b", enc_pub, test_seed(55), [1u8, 2, 3]) is .Err(_)
+    assert encode_sealed_batch(batch, seed, "node-b", enc_pub, seed, hl_nonce()) is .Err(_)
+    assert encode_sealed_batch(batch, seed, "node-a", enc_pub, test_seed(55), hl_nonce()) is .Err(_)
+    assert encode_sealed_batch(batch, seed, "node-b", "zz", test_seed(55), hl_nonce()) is .Err(_)
+    assert encode_sealed_batch(batch, seed, "bad node", enc_pub, test_seed(55), hl_nonce()) is .Err(_)
+    // Relayed third-party operations cannot be sealed under the
+    // sender's authorship.
+    let other = Replica.new("node-x")
+    let relayed = Batch { from: "node-a", clock: "node-a=1", ops: [other.put("k2", "v2")] }
+    assert encode_sealed_batch(relayed, seed, "node-b", enc_pub, test_seed(55), hl_nonce()) is .Err(_)
+    // Entropy count must match the emitted batch count exactly, and
+    // an ephemeral/nonce pair may not repeat inside one call.
+    assert a.make_sealed_batches(seed, "node-b", enc_pub,
+        Vec.new<Vec<u8>>(), Vec.new<Vec<u8>>()) is .Err(_)
+    let secrets = Vec.new<Vec<u8>>()
+    secrets.push(test_seed(55))
+    secrets.push(test_seed(55))
+    let nonces = Vec.new<Vec<u8>>()
+    nonces.push(hl_nonce())
+    nonces.push(hl_nonce())
+    assert seal_batches([batch.clone(), batch.clone()], seed, "node-b", enc_pub,
+        secrets, nonces) is .Err(_)
+    let ok_secrets = Vec.new<Vec<u8>>()
+    ok_secrets.push(test_seed(55))
+    let ok_nonces = Vec.new<Vec<u8>>()
+    ok_nonces.push(hl_nonce())
+    let made = a.make_sealed_batches(seed, "node-b", enc_pub, ok_secrets, ok_nonces)
+    assert made is .Ok(_)
+    assert (match made { .Ok(v) => v.len(), .Err(_) => 0 }) == 1
+}
+
+test "document tombstone summary still hides fields after compaction" {
+    let a = Replica.new("node-a")
+    assert a.try_put_field("doc", "x", "1") is .Ok(_)
+    assert a.try_delete_document("doc") is .Ok(_)
+    assert a.get_field("doc", "x") is .None
+    let compacted = a.compact_tombstones(1000000)
+    assert compacted >= 1
+    assert a.gc_stamp_count() >= 1
+    assert a.get_field("doc", "x") is .None
+    assert a.document_fields("doc").len() == 0
+    let restored = Replica.import_state(a.export_state())
+    assert restored is .Ok(_)
+    let r = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert r.get_field("doc", "x") is .None
+    assert r.document_fields("doc").len() == 0
 }
