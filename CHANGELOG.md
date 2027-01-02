@@ -5,6 +5,38 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- Honest-limit elimination: GC frontier-gated anti-resurrect and
+  deterministic fail-closed fork heal, 6 new tests (113 total).
+  Summary pruning now folds the stable frontier and pruned stamp
+  clocks into a persisted GC frontier watermark plus lamport
+  floor (state payload v5; v4/v3/v2/v1 still import); live apply
+  rejects new operations not causally following the watermark,
+  so stale resurrection after prune fails closed for outsiders
+  and Byzantine members with the membership guard on or off.
+  Fork evidence quarantines the forked author at apply;
+  `heal_fork(winning_op)` converges every replica given the same
+  authenticated winner and refuses (no state change) a winner
+  matching neither evidenced digest, a pruned forked id, a GC
+  summary derived from the losing delete, or a lamport rollback.
+  Two existing test bodies updated to the stronger semantics
+  (names retained): r3 Byzantine stale-stamp and r5
+  closed-membership guard now assert rejection after prune /
+  guard-disable instead of resurrection.
+- Integration of main `730dc5c` (v0.1.3 / Blood 0.0.30) into
+  `hardening/qc-pass`: package/examples 0.1.3, workspace
+  toolchain 0.0.30, CI installer Blood 0.0.30 with pinned
+  SHA-256 (hardening pins retained), CODEOWNERS and SECURITY
+  contact carried. SHA256SUMS regenerated last, complete
+  including CI workflow and CODEOWNERS.
+
+## [0.1.3] - 2027-01-02
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.29 to Blood 0.0.30; package patch version bumped for the 0.0.30 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.2] - 2027-01-01
+
 - Integration of main `42662fd` (v0.1.1 NOTICE, v0.1.2 / Blood
   0.0.29) into `hardening/qc-pass`: package/examples 0.1.2,
   workspace toolchain and CI installer Blood 0.0.29 (CI hardening

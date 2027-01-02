@@ -1609,14 +1609,17 @@ test "r3 byzantine stale stamp cannot resurrect after compact stable" {
     let bz = crafted("node-b", 2, 2, "k", "zombie2", "node-b=2")
     assert a.apply(bz) is .ConflictLost
     assert a.get("k") is .None
-    // The explicit opt-in prune is the documented danger zone:
-    // only under honest closed membership. After it, the same
-    // stale stamp would resurrect -- that is why it is opt-in.
+    // Pruning installs the GC frontier watermark: the same stale
+    // stamp now fails closed instead of resurrecting, with no
+    // honest-closed-membership assumption (guard is off here).
     assert a.prune_gc_summaries() is .Ok(1)
     assert a.gc_stamp_count() == 0
+    assert a.gc_lamport_floor() == 3
+    assert a.gc_frontier().get("node-a") == 3
     let zombie2 = crafted("node-y", 1, 1, "k", "zombie3", "node-y=1")
-    assert a.apply(zombie2) is .Applied
-    assert (a.get("k") ?? "") == "zombie3"
+    assert a.apply(zombie2) is .Rejected
+    assert a.get("k") is .None
+    assert !a.has_op("node-y:1")
 }
 
 test "r3 signed state rollback and wrong node are rejected when fresh" {
@@ -2420,9 +2423,10 @@ test "r5 closed membership guard blocks stale non member resurrect" {
     assert back.membership_epoch() == 2
     assert back.membership_guard_enabled()
     assert back.apply(zombie) is .Rejected
-    // Disabling is explicit, and only then can the zombie land.
+    // Disabling the guard no longer re-opens resurrection: the
+    // GC frontier watermark still rejects the stale zombie.
     assert back.set_membership_guard(false) is .Ok(_)
-    assert back.apply(zombie) is .ConflictLost
+    assert back.apply(zombie) is .Rejected
     assert (back.get("k") ?? "") == "alive"
 }
 
@@ -3001,4 +3005,206 @@ test "document tombstone summary still hides fields after compaction" {
     let r = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
     assert r.get_field("doc", "x") is .None
     assert r.document_fields("doc").len() == 0
+}
+
+// ---------- gc frontier gate + fork heal (honest-limit elimination) ----------
+
+test "gc frontier gate blocks stale resurrect and persists v5" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "v")
+    let _ = a.put("x", "1")
+    let _ = a.delete("k")
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    assert a.compact_stable() is .Ok(1)
+    let _ = b.put("proof", "seen")
+    let _ = exchange(mut a, mut b)
+    // Guard is OFF: the watermark alone must stop resurrection.
+    assert !a.membership_guard_enabled()
+    assert a.prune_gc_summaries() is .Ok(1)
+    assert a.gc_stamp_count() == 0
+    assert a.gc_lamport_floor() == 3
+    assert a.gc_frontier().get("node-a") == 3
+    assert a.gc_frontier().get("node-b") == 1
+    // Outsider stale put under a fresh id: rejected, no log entry.
+    let zombie = crafted("node-y", 1, 1, "k", "zombie", "node-y=1")
+    assert a.apply(zombie) is .Rejected
+    assert a.apply_checked(zombie) is .Err(_)
+    assert a.get("k") is .None
+    assert !a.has_op("node-y:1")
+    // Byzantine member stale stamp, next seq: also rejected.
+    let bz = crafted("node-b", 2, 2, "k", "zombie2", "node-b=2")
+    assert a.apply(bz) is .Rejected
+    assert a.get("k") is .None
+    // Frontier semantics: a pre-stability operation for another
+    // key that was never held here is rejected permanently.
+    let late = crafted("node-y", 1, 1, "other", "late", "node-y=1")
+    assert a.apply(late) is .Rejected
+    assert a.get("other") is .None
+    // Watermark and floor survive export/import (state v5).
+    let restored = Replica.import_state(a.export_state())
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.gc_frontier().encode() == a.gc_frontier().encode()
+    assert back.gc_lamport_floor() == 3
+    assert back.apply(zombie) is .Rejected
+    assert back.get("k") is .None
+    // A legitimate post-delete member write dominates the
+    // watermark and lands.
+    let _ = b.put("k", "alive")
+    let _ = exchange(mut a, mut b)
+    assert (a.get("k") ?? "") == "alive"
+}
+
+test "gc frontier gate new member must sync past watermark" {
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let _ = a.put("k", "v")
+    let _ = a.delete("k")
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    assert a.compact_stable() is .Ok(1)
+    let _ = b.put("proof", "seen")
+    let _ = exchange(mut a, mut b)
+    assert a.prune_gc_summaries() is .Ok(1)
+    // A member joining after the prune writes from a stale causal
+    // context: fail-closed until it syncs past the watermark.
+    let c = Replica.new("node-c")
+    let early = c.put("early", "stale-context")
+    assert a.apply(early) is .Rejected
+    assert a.get("early") is .None
+    let _ = exchange(mut a, mut c)
+    let after = c.put("after", "synced")
+    assert a.apply(after) is .Applied
+    assert (a.get("after") ?? "") == "synced"
+}
+
+test "gc watermark crafted state fails closed" {
+    // Watermark ahead of derived frontier: inconsistent.
+    let payload = "{\"v\":5,\"node\":\"node-a\",\"epoch\":1,\"incarnation\":\"\",\"seq\":0,\"lamport\":1,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[],\"members\":[],\"acks\":[],\"gc_stamps\":[],\"pruned_ranges\":[],\"pruned\":[],\"forks\":[],\"membership_epoch\":0,\"membership_guard\":false,\"conflicts_dropped\":0,\"gc_frontier\":\"node-a=9\",\"gc_lamport_floor\":1,\"healed_forks\":[]}"
+    let doc = "{\"v\":2,\"checksum\":\"${sha256_hex(payload)}\",\"state\":${std.json.encode<str>(payload)}}"
+    assert Replica.import_state_strict(doc) is .Err(_)
+    // Healed fork id with no evidence: cannot pre-unquarantine.
+    let payload2 = "{\"v\":5,\"node\":\"node-a\",\"epoch\":1,\"incarnation\":\"\",\"seq\":0,\"lamport\":0,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[],\"members\":[],\"acks\":[],\"gc_stamps\":[],\"pruned_ranges\":[],\"pruned\":[],\"forks\":[],\"membership_epoch\":0,\"membership_guard\":false,\"conflicts_dropped\":0,\"gc_frontier\":\"\",\"gc_lamport_floor\":0,\"healed_forks\":[\"node-a:1\"]}"
+    let doc2 = "{\"v\":2,\"checksum\":\"${sha256_hex(payload2)}\",\"state\":${std.json.encode<str>(payload2)}}"
+    assert Replica.import_state_strict(doc2) is .Err(_)
+    // Floor without frontier (and vice versa) is inconsistent.
+    let payload3 = "{\"v\":5,\"node\":\"node-a\",\"epoch\":1,\"incarnation\":\"\",\"seq\":0,\"lamport\":1,\"clock\":\"\",\"online\":true,\"ops\":[],\"outbox_ids\":[],\"conflicts\":[],\"members\":[],\"acks\":[],\"gc_stamps\":[],\"pruned_ranges\":[],\"pruned\":[],\"forks\":[],\"membership_epoch\":0,\"membership_guard\":false,\"conflicts_dropped\":0,\"gc_frontier\":\"\",\"gc_lamport_floor\":1,\"healed_forks\":[]}"
+    let doc3 = "{\"v\":2,\"checksum\":\"${sha256_hex(payload3)}\",\"state\":${std.json.encode<str>(payload3)}}"
+    assert Replica.import_state_strict(doc3) is .Err(_)
+}
+
+test "fork quarantine and deterministic heal converges" {
+    let a = Replica.new("node-a")
+    let op_a = a.put("k", "from-a")
+    let fork = op_a.clone()
+    fork.value = "forked"
+    let p = Replica.new("node-p")
+    let q = Replica.new("node-q")
+    assert p.apply(op_a) is .Applied
+    assert q.apply(fork) is .Applied
+    let _ = exchange(mut p, mut q)
+    assert p.is_quarantined("node-a")
+    assert q.is_quarantined("node-a")
+    assert p.quarantined_authors().len() == 1
+    // Neither side accepts the author's next operation unhealed.
+    let next = a.put("k2", "second")
+    assert p.apply(next) is .Rejected
+    assert q.apply(next) is .Rejected
+    assert !p.has_op("node-a:2")
+    // A winner matching neither evidenced digest fails closed.
+    let third = crafted("node-a", 1, 1, "k", "third", "node-a=1")
+    assert p.heal_fork(third) is .Err(_)
+    assert (p.get("k") ?? "") == "from-a"
+    assert p.is_quarantined("node-a")
+    // Same authenticated winner on both sides: deterministic
+    // convergence regardless of which side was held.
+    assert p.heal_fork(fork) is .Ok(true)
+    assert q.heal_fork(fork) is .Ok(true)
+    assert (p.get("k") ?? "") == "forked"
+    assert (q.get("k") ?? "") == "forked"
+    assert !p.is_quarantined("node-a")
+    assert p.healed_fork_count() == 1
+    assert p.forks()[0].held_digest == (p.op_digest_of("node-a:1") ?? "")
+    // Idempotent for the same winner; the loser cannot re-heal.
+    assert p.heal_fork(fork) is .Ok(false)
+    assert p.heal_fork(op_a) is .Err(_)
+    assert (p.get("k") ?? "") == "forked"
+    // Quarantine lifted: the author's next operation lands.
+    assert p.apply(next) is .Applied
+    assert q.apply(next) is .Applied
+    let stats = exchange(mut p, mut q)
+    assert stats.rejected == 0
+    assert (p.get("k2") ?? "") == "second"
+    assert (q.get("k2") ?? "") == "second"
+    // Healed state persists; quarantine does not resurrect.
+    let restored = Replica.import_state(p.export_state())
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Replica.new("node-z") }
+    assert back.healed_fork_count() == 1
+    assert !back.is_quarantined("node-a")
+    assert (back.get("k") ?? "") == "forked"
+    assert back.apply(next) is .Duplicate
+}
+
+test "fork heal conflict set is deterministic" {
+    let a = Replica.new("node-a")
+    let op_a = a.put("k", "from-a")
+    let fork = op_a.clone()
+    fork.value = "forked"
+    let x = Replica.new("node-x")
+    let op_x = x.put("k", "from-x")
+    let p = Replica.new("node-p")
+    let q = Replica.new("node-q")
+    assert p.apply(op_a) is .Applied
+    assert p.apply(op_x) is .ConflictWon
+    assert q.apply(fork) is .Applied
+    assert q.apply(op_x) is .ConflictWon
+    let _ = exchange(mut p, mut q)
+    assert p.heal_fork(fork) is .Ok(true)
+    assert q.heal_fork(fork) is .Ok(true)
+    assert (p.get("k") ?? "") == "from-x"
+    assert (q.get("k") ?? "") == "from-x"
+    assert p.conflict_count() == 1
+    assert q.conflict_count() == 1
+    assert p.conflicts()[0].id == q.conflicts()[0].id
+    assert p.conflicts()[0].winner_op_id == q.conflicts()[0].winner_op_id
+}
+
+test "fork heal pruned or gc loser fails closed" {
+    // Pruned forked id: only a digest remains, heal refuses.
+    let a = Replica.new("node-a")
+    let b = Replica.new("node-b")
+    let first = a.put("k", "v1")
+    let _ = a.put("k", "v2")
+    let _ = exchange(mut a, mut b)
+    assert a.declare_members(["node-a", "node-b"]) is .Ok(_)
+    let _ = exchange(mut a, mut b)
+    assert a.prune_log_stable() is .Ok(1)
+    let fork = first.clone()
+    fork.value = "forked"
+    assert a.apply(fork) is .Rejected
+    assert a.is_quarantined("node-a")
+    assert a.heal_fork(fork) is .Err(_)
+    assert (a.get("k") ?? "") == "v2"
+    assert a.is_quarantined("node-a")
+    // GC summary derived from the losing delete: heal refuses
+    // rather than orphaning the summary.
+    let d = Replica.new("node-d")
+    let _ = d.put("k", "v")
+    let del = d.delete("k")
+    assert d.compact_tombstones(99) == 1
+    assert d.gc_stamp_count() == 1
+    let variant = del.clone()
+    variant.kind = .Put
+    variant.value = "zombie"
+    assert d.apply(variant) is .Rejected
+    assert d.heal_fork(variant) is .Err(_)
+    assert d.get("k") is .None
+    assert d.gc_stamp_count() == 1
+    // Healing with the held delete is the safe direction.
+    assert d.heal_fork(del) is .Ok(true)
+    assert !d.is_quarantined("node-d")
+    assert d.get("k") is .None
 }

@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_sync; not part of the library.
 Package {
     name: "bloodstack_sync_example"
-    version: "0.1.2"
+    version: "0.1.3"
     entry: "bloodstack_sync.main"
     caps: [.Stdio]
     deps: [

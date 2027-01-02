@@ -223,13 +223,21 @@ member.
 
 - `compact_stable()` drops tombstones dominated by the stable frontier,
   retaining a stamp summary per key unconditionally. Summary
-  pruning is the separate explicit `prune_gc_summaries()`, and it
-  is only safe under honest closed membership with no non-member
-  operation reaching `apply`: a Byzantine member (or outsider)
-  minting a stale-stamped put under a fresh operation id after
-  any proof would otherwise resurrect the key, and nothing can
-  distinguish that from a legitimate late write. Even the
-  explicit prune requires per-member proof — a held operation
+  pruning is the separate explicit `prune_gc_summaries()`: it
+  folds the stable frontier and each pruned stamp's causal clock
+  into a retained GC frontier watermark (`gc_frontier()`) plus a
+  lamport floor (`gc_lamport_floor()`), persisted in the v5 state
+  payload, and live `apply` thereafter fails closed on any new
+  operation whose clock does not dominate the watermark or whose
+  lamport is at or below the floor. A Byzantine member (or
+  outsider) minting a stale-stamped put under a fresh operation
+  id therefore cannot resurrect the key, with or without the
+  membership guard; only a write causally following the pruned
+  delete lands. The cost is frontier semantics: pre-stability
+  operations never held here are rejected permanently, and a
+  member joining after the prune must sync or bootstrap past the
+  watermark before its writes land. The explicit prune still
+  requires per-member proof — a held operation
   from each other member whose clock dominates the delete at a
   greater lamport, with all that member's earlier operations
   already received here — never acks alone. A member that has
@@ -264,9 +272,10 @@ claim a member's node id on the unsigned path — and a Byzantine
 member can still write (that is what membership means).
 `membership_epoch()` counts membership generations: it increments
 only when the declared set actually changes, and the epoch, guard
-flag, and dropped-conflict count persist in the v4 state payload.
-Disabling the guard (`set_membership_guard(false)`) is explicit
-and re-opens the resurrection window for pruned summaries.
+flag, and dropped-conflict count persist in the state payload.
+Disabling the guard (`set_membership_guard(false)`) is explicit;
+it no longer re-opens resurrection for pruned summaries, because
+the GC frontier watermark keeps rejecting stale operations.
 
 Retiring a member (re-declaring without it) is how a permanently
 offline replica stops blocking GC; only retire a member that will never
@@ -392,11 +401,26 @@ is rejected on every path and recorded as `ForkEvidence`
 holdings without moving operations). `exchange` compares overlapping
 holdings explicitly, because seen ranges alone cannot see a fork
 (both sides claim the same seq), counts forked ids as rejected, and
-never acks a rejected operation out of the sender's outbox. The held
-side always wins locally, so replicas that accepted opposite sides
-stay divergent until an operator resolves it (retire the forked
-identity, re-bootstrap); evidence persists in state export/import,
-with the held digest verified against the held operation on import.
+never acks a rejected operation out of the sender's outbox.
+Recording fork evidence quarantines the forked author
+(`is_quarantined(node)` / `quarantined_authors()`): live `apply`
+rejects new operations from that author, so neither side of the
+fork can keep extending into other replicas. Local minting is not
+blocked — one crafted variant must not brick the victim — but
+peers quarantine the author until healed. `heal_fork(winning_op)`
+installs an operator-authenticated winner deterministically:
+every replica given the same winning operation converges to the
+same log, entries, frontier, and conflict records for the healed
+id, whichever side it held, and quarantine lifts for that id.
+The library never picks a winner by digest order (an
+attacker-supplied variant could win that flip). Heal fails
+closed with no state change when the winner matches neither
+evidenced digest, the forked id was pruned from the log, a GC
+summary derives from the losing delete, or replacement would
+roll back lamport; those cases bootstrap from a healed peer's
+state export. Evidence persists in state export/import (held
+digest verified on import; healed ids persist in v5 and must
+name evidenced forks).
 
 ## Persistence
 
@@ -404,10 +428,11 @@ with the held digest verified against the held operation on import.
 membership, conflicts with identity, membership/acks, GC stamp
 summaries, pruned ranges/digests, epoch/incarnation, fork evidence,
 clocks, online flag, membership epoch/guard, dropped-conflict
-count — as a v2
-JSON envelope with a v4 payload (v3/v2/v1 payloads still import,
-guard off and epoch 0; older
-binaries reject v4 payloads instead of dropping the new fields) `{"v":2,"checksum":<sha256 hex>,"state":<payload>}` where
+count, GC frontier watermark and lamport floor, healed fork
+ids — as a v2
+JSON envelope with a v5 payload (v4/v3/v2/v1 payloads still
+import, guard off, epoch 0, empty watermark; older
+binaries reject v5 payloads instead of dropping the new fields) `{"v":2,"checksum":<sha256 hex>,"state":<payload>}` where
 the checksum covers the exact payload bytes. `Replica.import_state(text)`
 verifies the checksum before parsing, replays the log through the same
 validation as live delivery, and checks stored seq/lamport/frontier
@@ -492,12 +517,13 @@ of truth.
 | `r.make_sealed_batches(seed, recipient, enc_key, ephemerals, nonces)` / `r.make_sealed_delta_batches_ranges(ranges, seed, recipient, enc_key, ephemerals, nonces)` | Sealed sender helpers; one fresh ephemeral/nonce per batch, reuse inside a call refused. |
 | `r.apply_sealed_batch(text, secret, trusted)` / `r.apply_sealed_batch_atomic(text, secret, trusted)` | Verify + decrypt + apply a sealed batch addressed to this replica; any tamper fails closed. |
 | `r.forks()` / `r.fork_count()` / `r.op_digest_of(id)` | Fork-equivocation evidence and held-operation digests. |
+| `r.heal_fork(winning_op)` / `r.is_quarantined(node)` / `r.quarantined_authors()` / `r.healed_fork_count()` | Deterministic fail-closed fork heal with an authenticated winner; unhealed fork authors are quarantined at apply. |
 | `r.conflicts()` / `r.open_conflicts()` / `r.resolve_conflict(id, value)` / `r.clear_conflicts()` | Conflict history with pair identity, open set, propagating resolution. |
 | `r.clock()` / `r.lamport_now()` / `r.node_id()` / `r.effective_id()` / `r.epoch()` | Clock snapshots and identity. |
 | `r.rotate_epoch()` / `r.rotate_epoch_with_entropy(entropy)` | New incarnation identity for a restored/cloned replica; entropy form for same-snapshot clones. |
 | `r.declare_members(ids)` / `r.record_ack(node, clock)` / `r.stable_frontier()` | Membership, ack frontiers, causal-stability frontier. |
 | `r.declare_members_closed(ids)` / `r.set_membership_guard(bool)` / `r.membership_epoch()` / `r.membership_guard_enabled()` | Closed-membership guard: live apply rejects non-member authors; epoch counts set changes. |
-| `r.compact_stable()` / `r.prune_gc_summaries_guarded()` / `r.prune_gc_summaries()` / `r.prune_log_stable()` / `r.gc_stamp_count()` / `r.pruned_count()` / `r.can_serve_delta(ranges)` | Causal-stability tombstone/log GC; guarded summary prune requires the membership guard. |
+| `r.compact_stable()` / `r.prune_gc_summaries_guarded()` / `r.prune_gc_summaries()` / `r.prune_log_stable()` / `r.gc_stamp_count()` / `r.gc_frontier()` / `r.gc_lamport_floor()` / `r.pruned_count()` / `r.can_serve_delta(ranges)` | Causal-stability tombstone/log GC; summary prune installs the anti-resurrect GC frontier watermark, guarded form also requires the membership guard. |
 | `r.conflicts_dropped()` / `r.conflict_log_full()` | Conflict-cap loss observability (dropped recording attempts). |
 | `r.export_state()` / `Replica.import_state(text)` / `Replica.import_state_strict(text)` | Checksummed full-state JSON round trip (v1 importable via `import_state`; strict form rejects v1 downgrade). |
 | `r.export_state_signed(seed)` / `Replica.import_state_signed(text, pub)` / `Replica.import_state_signed_fresh(text, pub, node, frontier)` / `Replica.import_state_signed_fresh_seen(text, pub, node, effective, frontier, seen_ranges, lamport)` | Signed state export/import; fresh forms reject rollback/wrong node, seen form also binds gap holdings/incarnation/lamport. |
@@ -535,7 +561,7 @@ wire bytes=614
 blood test
 ```
 
-107 tests cover both clocks, the operation log, offline queue behavior,
+113 tests cover both clocks, the operation log, offline queue behavior,
 LWW ordering in both arrival orders, tombstones, conflict detection
 (put/put and delete/put), delta batches, frontier-gap healing (gap
 arrival, stepwise frontier, permuted delivery, dropped-operation
@@ -586,7 +612,13 @@ signature / ephemeral key / nonce / sender / recipient / algorithm /
 version / hex canonicality / low-order key, wrong recipient secret
 and replica, untrusted and duplicate-trusted senders, cross-protocol
 confusion, weak/reused ephemeral inputs, relayed-authorship
-rejection), each asserting no state change on failure.
+rejection), each asserting no state change on failure — plus GC
+frontier-gate regressions (stale outsider/member resurrection
+after summary prune with the guard off, v5 watermark persistence,
+new-member sync-past-watermark, crafted watermark/healed-fork
+state rejection) and fork-heal regressions (author quarantine,
+deterministic convergence and conflict set from opposite sides,
+wrong-winner / pruned-id / GC-loser fail-closed heal).
 
 ## Limits
 
@@ -607,14 +639,18 @@ rejection), each asserting no state change on failure.
   that key's GC summary retained, and per-key winner operations plus
   retained GC summaries / pruned digests are kept by design.
   Summaries are retained unless the caller explicitly prunes
-  them. `prune_gc_summaries_guarded()` requires the
-  closed-membership guard, so a stale non-member put is rejected
-  instead of resurrecting the key; the legacy
-  `prune_gc_summaries()` still assumes honest closed membership
-  with no non-member operation reaching `apply`, and after that
-  opt-in prune an outsider (or a Byzantine member, under either
-  form) can resurrect a key with a stale-stamp put under a fresh
-  id. Peers outside the declared membership bootstrap from state
+  them. Pruning summaries (either form) installs the GC
+  frontier watermark, so a stale-stamp put under a fresh id —
+  outsider or Byzantine member, guard on or off — is rejected
+  instead of resurrecting the key; `prune_gc_summaries_guarded()`
+  additionally requires the closed-membership guard. Frontier
+  semantics are the price: pre-stability operations never held
+  here are rejected permanently, and a member joining after a
+  prune must sync/bootstrap past the watermark first. A genuinely
+  newer write (dominating clock, greater lamport) still lands —
+  on the unsigned path that includes a forged causal context, so
+  authorship still needs signed/sealed batches plus the guard.
+  Peers outside the declared membership bootstrap from state
   export, not deltas. Conflict history is capped at
   `max_conflicts()` records; past the cap, recording attempts are
   dropped and counted by `conflicts_dropped()` — convergence is
@@ -649,9 +685,13 @@ rejection), each asserting no state change on failure.
   within bounds, which delta sync does automatically.
 - Node ids must stay unique per live incarnation. Two live replicas
   sharing an effective id will mint colliding operation ids (detected
-  as forks on merge, recorded as fork evidence, but not auto-healed:
-  opposite sides of a fork stay divergent until an operator retires
-  one identity); a restored/cloned replica must `rotate_epoch()`
+  as forks on merge, recorded as fork evidence, and the author is
+  quarantined at apply until `heal_fork()` installs the same
+  authenticated winner on every replica — deterministic
+  convergence, never a digest-order coin flip; a pruned forked id
+  or a GC summary derived from the losing delete cannot heal in
+  place and bootstraps from a healed state export); a
+  restored/cloned replica must `rotate_epoch()`
   before writing alongside the original, and only one live copy per
   snapshot may rotate to a given epoch. Base ids shaped
   `${base}-e${digits}` are reserved and cannot mint in epoch 1.

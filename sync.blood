@@ -49,12 +49,31 @@ namespace bloodstack_sync
 // drops only tombstones every member has seen. A compacted tombstone
 // leaves a retained stamp summary, so a late older put stays Stale and
 // can never resurrect the key; summaries are retained by
-// compact_stable() unconditionally (a Byzantine stale-stamped
-// put under a fresh id would otherwise resurrect the key) and
-// pruned only by the explicit, honest-closed-membership-only
-// prune_gc_summaries(). The
-// legacy compact_tombstones(before_lamport) keeps the same summary, so
-// it is resurrection-safe even when the caller compacts early.
+// compact_stable() unconditionally. Pruning a summary
+// (prune_gc_summaries / prune_gc_summaries_guarded) no longer relies
+// on honest closed membership: it folds the stable frontier and the
+// pruned stamp clocks into a retained, persisted GC frontier
+// watermark plus a lamport floor, and live apply() thereafter fails
+// closed on any new operation whose clock does not dominate that
+// watermark or whose lamport is at or below the floor. A stale put
+// under a fresh id -- outsider or Byzantine member -- therefore
+// cannot resurrect a pruned key; only a write that demonstrably
+// causally follows the pruned delete (dominating clock, greater
+// lamport) lands, which is exactly a legitimate post-delete write.
+// The legacy compact_tombstones(before_lamport) keeps the same
+// summary, so it is resurrection-safe even when the caller compacts
+// early.
+//
+// Fork equivocation (same operation id, different content) is
+// fail-closed: recording fork evidence quarantines the forked
+// author -- new operations arriving from that author are rejected
+// at the merge boundary -- until heal_fork() is given
+// the winning operation (authenticated out of band, e.g. by its
+// signed batch). Heal is deterministic: every replica given the
+// same winning operation converges to the same log, entries,
+// frontier, and conflict set; a winner matching neither evidenced
+// digest, or a forked id already pruned from the log, is an error
+// with no state change.
 //
 // Conflicts carry a canonical pair identity (both operation ids, both
 // stamps and clocks, the winner, and resolution state), deduplicated
@@ -105,8 +124,9 @@ namespace bloodstack_sync
 // whole document checksum-bound. Closed membership can be enforced
 // in code, not just promised by the caller:
 // declare_members_closed() makes apply() reject operations from
-// non-members, which is what makes prune_gc_summaries_guarded()
-// safe against stale non-member resurrection.
+// non-members; combined with the GC frontier watermark that
+// summary pruning installs, stale non-member resurrection fails
+// closed even if the guard is later disabled.
 
 // ---------- operation kinds and outcomes ----------
 
@@ -891,6 +911,19 @@ pub struct Replica {
     conflicts_dropped: u64
     acks: Vec<Ack>
     gc_stamps: Vec<GcStamp>
+    // GC frontier watermark: join of the stable frontier and every
+    // pruned stamp clock at summary-prune time, plus the greatest
+    // pruned stamp lamport. Monotonic, persisted (state v5), and
+    // enforced fail-closed in live apply(): a new operation must
+    // dominate this clock and exceed the lamport floor, so pruning
+    // a summary can never resurrect its key. Empty/0 before the
+    // first summary prune.
+    gc_frontier: VectorClock
+    gc_lamport_floor: u64
+    // Operation ids whose fork evidence has been healed by
+    // heal_fork(); evidence is retained for audit, but a healed id
+    // no longer quarantines its author. Persisted (state v5).
+    healed_forks: Vec<str>
     // Operations pruned from the log under causal stability, as
     // per-node seq ranges plus a content digest per pruned id, so
     // redelivery is still Duplicate/fork-checked and the frontier
@@ -954,6 +987,9 @@ pub fn Replica.new(node: str) -> Replica {
         conflicts_dropped: 0,
         acks: Vec.new<Ack>(),
         gc_stamps: Vec.new<GcStamp>(),
+        gc_frontier: VectorClock.new(),
+        gc_lamport_floor: 0,
+        healed_forks: Vec.new<str>(),
         pruned: Vec.new<SeenRange>(),
         pruned_ops: Vec.new<PrunedOp>(),
         fork_log: Vec.new<ForkEvidence>(),
@@ -1439,6 +1475,12 @@ priv fn Replica.try_write_reserved(mut r: Replica, kind: OpKind, key: str, value
         if e.node != effective { snapshot.set_max(e.node, e.count) }
     }
     snapshot.set_max(effective, seq)
+    if !snapshot.dominates(r.gc_frontier) || lamport <= r.gc_lamport_floor {
+        // Inconsistent state (crafted/imported watermark ahead of
+        // local holdings): a local write peers would reject at
+        // their GC gate must not mint here either.
+        return .Err("local write does not dominate the gc frontier watermark; state is inconsistent")
+    }
     let op = Op {
         id: "${effective}:${seq}",
         node: effective.clone(),
@@ -1726,6 +1768,223 @@ priv fn Replica.note_forks_with(mut r: Replica, other: Replica) -> u64 {
         }
     }
     found
+}
+
+// True when `node` authored a forked operation id whose evidence
+// has not been healed. Quarantine is fail-closed at the merge
+// boundary: live apply() rejects new operations from a quarantined
+// author, so an equivocating identity cannot keep extending
+// either side of the fork into other replicas while they diverge.
+// Local minting is not blocked (one crafted variant must not brick
+// the victim replica); peers quarantine the author until healed. Duplicates and fork-variant redelivery of
+// already-held ids still resolve first (Duplicate / recorded
+// evidence), and heal_fork() lifts the quarantine per healed id.
+pub fn Replica.is_quarantined(r: Replica, node: str) -> bool {
+    for f in r.fork_log {
+        if r.healed_forks.contains(f.op_id) { continue }
+        let parsed = parse_op_id(f.op_id)
+        if parsed is .Some(_)
+            && (parsed ?? SeenRange { node: "", lo: 0, hi: 0 }).node == node {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Replica.quarantined_authors(r: Replica) -> Vec<str> {
+    let out = Vec.new<str>()
+    for f in r.fork_log {
+        if r.healed_forks.contains(f.op_id) { continue }
+        let parsed = parse_op_id(f.op_id)
+        if parsed is .None { continue }
+        let author = (parsed ?? SeenRange { node: "", lo: 0, hi: 0 }).node
+        if !out.contains(author) { out.push(author) }
+    }
+    out.sort()
+    out
+}
+
+pub fn Replica.healed_fork_count(r: Replica) -> u64 {
+    r.healed_forks.len()
+}
+
+// Deterministically heal one forked operation id by installing
+// `winning` as the held operation. The caller must authenticate
+// the winner out of band (signed batch / operator decision): the
+// library never picks a winner by digest order, because an
+// attacker-supplied variant could win that coin flip. Every
+// replica healed with the same winning operation converges to the
+// same log content, entries, frontier, and conflict records
+// involving the healed id, regardless of which side it held.
+// Fail-closed, with no state change, when: the winner is invalid,
+// no fork evidence names its id, its digest matches neither
+// evidenced side, the forked id was pruned from the log (only a
+// digest remains -- bootstrap from a healed peer's state export),
+// a retained GC summary names the losing delete, or replacing the
+// loser would roll the lamport counter back. Returns Ok(true)
+// when this call healed the id, Ok(false) when it was already
+// healed with this winner. Evidence is retained with
+// held_digest=winner, rejected_digest=loser for audit.
+pub fn Replica.heal_fork(mut r: Replica, winning: Op) -> Result<bool, str> {
+    let checked = validate_op(winning)
+    if checked is .Err(_) {
+        return .Err(match checked { .Err(m) => m, .Ok(_) => "invalid winning operation" })
+    }
+    let win_digest = op_digest(winning)
+    let evidence = Vec.new<ForkEvidence>()
+    for f in r.fork_log {
+        if f.op_id == winning.id { evidence.push(f.clone()) }
+    }
+    if evidence.is_empty() {
+        return .Err("no fork evidence for operation: ${winning.id}")
+    }
+    let held_pos = r.op_index.lookup(winning.id.clone())
+    if held_pos is .None {
+        return .Err("forked operation ${winning.id} is not in the log (pruned); bootstrap from a healed state export")
+    }
+    let held = r.log[held_pos ?? 0].clone()
+    let held_digest = op_digest(held)
+    // The winner must be one side of the evidenced fork: either
+    // what this replica holds, or a rejected variant it recorded.
+    let loser_digest = ""
+    if held_digest == win_digest {
+        loser_digest = evidence[0].rejected_digest.clone()
+    } else {
+        let matched = false
+        for f in evidence {
+            if f.rejected_digest == win_digest { matched = true }
+        }
+        if !matched {
+            return .Err("winning operation digest matches neither side of the fork evidence for ${winning.id}")
+        }
+        loser_digest = held_digest.clone()
+    }
+    if r.healed_forks.contains(winning.id) {
+        if held_digest == win_digest { return .Ok(false) }
+        return .Err("operation ${winning.id} was already healed with a different winner")
+    }
+    if held_digest != win_digest {
+        // A retained GC summary derived from the losing delete
+        // would become a phantom (or suppress the winner) after
+        // replacement; refuse instead of guessing.
+        for stamp in r.gc_stamps {
+            if "${stamp.node}:${stamp.seq}" == winning.id
+                && (!(winning.kind is .Delete) || stamp.key != winning.key
+                    || stamp.lamport != winning.lamport
+                    || stamp.clock != winning.clock) {
+                return .Err("gc summary for key ${stamp.key} derives from the losing fork side of ${winning.id}; bootstrap from a healed state export")
+            }
+        }
+        // Lamport must never roll back: if the loser alone carries
+        // the local lamport maximum and the winner is stamped
+        // lower, replacement would break the persisted invariant.
+        if winning.lamport < r.lamport {
+            let other_max: u64 = 0
+            for op in r.log {
+                if op.id != winning.id && op.lamport > other_max {
+                    other_max = op.lamport
+                }
+            }
+            if other_max < r.lamport {
+                return .Err("healing ${winning.id} would roll back the lamport counter; bootstrap from a healed state export")
+            }
+        }
+        r.log[held_pos ?? 0] = winning.clone()
+        // Outbox carries the winner, never the losing variant.
+        let queued = Vec.new<Op>()
+        for op in r.outbox {
+            if op.id == winning.id { queued.push(winning.clone()) }
+            else { queued.push(op.clone()) }
+        }
+        r.outbox = queued
+        // Conflict records involving the healed id described the
+        // losing side; drop them and re-derive against the winner
+        // below so both sides record the same pairs.
+        let kept_conflicts = Vec.new<Conflict>()
+        for c in r.conflict_log {
+            if c.existing_op_id != winning.id
+                && c.incoming_op_id != winning.id {
+                kept_conflicts.push(c.clone())
+            }
+        }
+        r.conflict_log = kept_conflicts
+        r.rebuild_conflict_indexes()
+        r.rebuild_log_indexes()
+        // Rebuild entries deterministically: replay the log in
+        // stamp order through install(), which enforces retained
+        // GC summaries exactly as live apply does.
+        let sorted = Vec.new<Op>()
+        for op in r.log { sorted.push(op.clone()) }
+        sorted.sort_by({ x, y =>
+            if x.lamport < y.lamport { return .Less }
+            if x.lamport > y.lamport { return .Greater }
+            if x.node < y.node { return .Less }
+            if x.node > y.node { return .Greater }
+            if x.seq < y.seq { return .Less }
+            if x.seq > y.seq { return .Greater }
+            .Equal
+        })
+        r.entries = Vec.new<Entry>()
+        r.entry_index = Map.new<str, u64>()
+        for op in sorted { r.install(op) }
+        // Frontier and seen-max are pure functions of holdings.
+        r.clock = VectorClock.new()
+        for range in r.pruned {
+            if range.lo == 1 { r.clock.set_max(range.node, range.hi) }
+        }
+        r.seen_max = VectorClock.new()
+        for entry in r.pruned_ops {
+            let parsed = parse_op_id(entry.id)
+            if parsed is .Some(_) {
+                let id_range = parsed ?? SeenRange { node: "", lo: 0, hi: 0 }
+                r.seen_max.set_max(id_range.node, id_range.lo)
+            }
+        }
+        let authors = Vec.new<str>()
+        for op in r.log {
+            r.seen_max.set_max(op.node, op.seq)
+            if !authors.contains(op.node) { authors.push(op.node.clone()) }
+        }
+        for author in authors { r.advance_frontier(author) }
+        if winning.lamport > r.lamport { r.lamport = winning.lamport }
+        // Record winner conflicts against maximal concurrent
+        // divergent operations on its key, as live arrival would.
+        let win_clock = match VectorClock.decode(winning.clock) {
+            .Ok(c) => c,
+            .Err(_) => VectorClock.new(),
+        }
+        let maximals = match r.key_frontier.lookup(winning.key.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<u64>(),
+        }
+        for mpos in maximals {
+            let m = r.log[mpos].clone()
+            if m.id == winning.id { continue }
+            let m_clock = match VectorClock.decode(m.clock) {
+                .Ok(c) => c,
+                .Err(_) => VectorClock.new(),
+            }
+            if (win_clock.is_concurrent(m_clock)
+                || win_clock.compare(m_clock) is .Equal)
+                && ops_diverge(m, winning) {
+                r.record_conflict_pair(m, winning)
+            }
+        }
+    }
+    // Normalize evidence to held=winner, rejected=loser (one
+    // record), and lift quarantine for this id.
+    let normalized = Vec.new<ForkEvidence>()
+    for f in r.fork_log {
+        if f.op_id != winning.id { normalized.push(f.clone()) }
+    }
+    normalized.push(ForkEvidence {
+        op_id: winning.id.clone(),
+        held_digest: win_digest,
+        rejected_digest: loser_digest,
+    })
+    r.fork_log = normalized
+    r.healed_forks.push(winning.id.clone())
+    .Ok(true)
 }
 
 // How many pruned operations a peer holding `peer_ranges` is
@@ -2057,6 +2316,34 @@ priv fn Replica.apply_checked_bounded(mut r: Replica, op: Op, enforce_bounds: bo
         // claim a member's node id on the unsigned path.
         return .Err("operation author ${op.node} is not a declared member (closed membership, epoch ${r.membership_epoch})")
     }
+    if enforce_bounds && !r.gc_frontier.entries.is_empty() {
+        // GC frontier gate (anti-resurrect): summary pruning folded
+        // the stable frontier and pruned stamp clocks into this
+        // watermark. A new operation that does not causally follow
+        // it -- or is stamped at/below the pruned lamport floor --
+        // predates proven causal stability and fails closed, even
+        // under a fresh id, even from a member, even with the
+        // membership guard off. Duplicates/fork variants resolved
+        // above; state-import replay is exempt (stored operations
+        // predate the watermark legitimately). A legitimate
+        // post-delete write dominates the watermark by construction
+        // (its author acked / synced past stability), and a new
+        // member must sync or bootstrap before its writes land.
+        let gate_clock = match VectorClock.decode(op.clock) {
+            .Ok(c) => c,
+            .Err(_) => VectorClock.new(),
+        }
+        if !gate_clock.dominates(r.gc_frontier)
+            || op.lamport <= r.gc_lamport_floor {
+            return .Err("operation ${op.id} does not dominate the gc frontier watermark ${r.gc_frontier.encode()} (lamport floor ${r.gc_lamport_floor}); refusing stale operation after summary prune")
+        }
+    }
+    if enforce_bounds && r.is_quarantined(op.node) {
+        // Fork quarantine: the author equivocated on an unhealed
+        // id, so neither side may extend until heal_fork() installs
+        // an authenticated winner. Fail-closed, no state change.
+        return .Err("operation author ${op.node} is quarantined by unhealed fork evidence; heal_fork before accepting more operations from this author")
+    }
     if enforce_bounds && op.node != r.effective_id()
         && r.seen_max.get(op.node) == 0 {
         // Distinct-author bound: every held author enters the causal
@@ -2348,6 +2635,9 @@ priv fn Replica.snapshot_clone(r: Replica) -> Replica {
         conflicts_dropped: r.conflicts_dropped,
         acks: r.acks.clone(),
         gc_stamps: r.gc_stamps.clone(),
+        gc_frontier: r.gc_frontier.clone_clock(),
+        gc_lamport_floor: r.gc_lamport_floor,
+        healed_forks: r.healed_forks.clone(),
         pruned: r.pruned.clone(),
         pruned_ops: r.pruned_ops.clone(),
         fork_log: r.fork_log.clone(),
@@ -2380,6 +2670,9 @@ priv fn Replica.restore_from(mut r: Replica, move snapshot: Replica) {
     r.conflicts_dropped = snapshot.conflicts_dropped
     r.acks = snapshot.acks
     r.gc_stamps = snapshot.gc_stamps
+    r.gc_frontier = snapshot.gc_frontier
+    r.gc_lamport_floor = snapshot.gc_lamport_floor
+    r.healed_forks = snapshot.healed_forks
     r.pruned = snapshot.pruned
     r.pruned_ops = snapshot.pruned_ops
     r.fork_log = snapshot.fork_log
@@ -2968,6 +3261,17 @@ pub fn Replica.gc_stamp_count(r: Replica) -> u64 {
     r.gc_stamps.len()
 }
 
+// The retained GC frontier watermark installed by summary pruning
+// (empty before the first prune) and its lamport floor. Live
+// apply() rejects new operations not dominating both.
+pub fn Replica.gc_frontier(r: Replica) -> VectorClock {
+    r.gc_frontier.clone_clock()
+}
+
+pub fn Replica.gc_lamport_floor(r: Replica) -> u64 {
+    r.gc_lamport_floor
+}
+
 pub fn Replica.gc_stamps(r: Replica) -> Vec<GcStamp> {
     let out = Vec.new<GcStamp>()
     for stamp in r.gc_stamps { out.push(stamp.clone()) }
@@ -3076,23 +3380,25 @@ pub fn Replica.compact_stable(mut r: Replica) -> Result<u64, str> {
     }
     r.entries = out
     r.rebuild_entry_index()
-    // Stamp summaries are RETAINED here, unconditionally. Pruning
-    // one is only safe under honest closed membership: a Byzantine
-    // member (or any outsider, since apply() is not a write ACL)
-    // can mint a brand-new operation id carrying a stale stamp
-    // after any proof operation, and with the summary gone that
-    // put resurrects the deleted key. No ack/proof condition can
-    // distinguish that from a legitimate late write, so summary
-    // pruning is the explicit, opt-in prune_gc_summaries() below.
+    // Stamp summaries are RETAINED here, unconditionally.
+    // Pruning one is the explicit prune_gc_summaries() below,
+    // which first folds the stable frontier and stamp clock into
+    // the retained GC frontier watermark so the apply() gate --
+    // not caller honesty -- rejects stale resurrection attempts.
     .Ok(dropped)
 }
 
 // Explicitly prune retained GC stamp summaries under causal
-// stability, returning how many were pruned. ONLY safe when
-// membership is closed AND every member is honest AND no
-// non-member operation can reach apply(): after pruning, a
-// stale-stamped put under a fresh operation id resurrects the
-// key, and nothing here can tell it from a legitimate write.
+// stability, returning how many were pruned. Pruning installs the
+// GC frontier watermark (stable frontier + pruned stamp clocks +
+// lamport floor, persisted in state v5) and live apply() fails
+// closed on any new operation not causally following it, so a
+// stale-stamped put under a fresh id -- outsider or Byzantine
+// member, guard on or off -- cannot resurrect the key. The cost
+// is frontier semantics: operations minted before stability that
+// were never held here are rejected permanently, and a member
+// joining after the prune must sync/bootstrap past the watermark
+// before its writes land.
 // Even then, pruning needs proof, not just acks. An ack is a claim:
 // a member (or a forged/replayed ack in its name) can claim the
     // delete was seen while understating its own counter, hiding a
@@ -3169,6 +3475,20 @@ pub fn Replica.prune_gc_summaries(mut r: Replica) -> Result<u64, str> {
         }
         if prunable {
             pruned_summaries = pruned_summaries + 1
+            // Fold the proof into the retained watermark BEFORE
+            // dropping the summary: stable frontier plus this
+            // stamp's causal clock, and the stamp lamport as a
+            // floor. From here the apply() gate, not caller
+            // honesty, is what stops resurrection.
+            r.gc_frontier.merge(stable.clone_clock())
+            let stamp_clock = match VectorClock.decode(stamp.clock) {
+                .Ok(c) => c,
+                .Err(_) => VectorClock.new(),
+            }
+            r.gc_frontier.merge(stamp_clock)
+            if stamp.lamport > r.gc_lamport_floor {
+                r.gc_lamport_floor = stamp.lamport
+            }
         } else {
             kept.push(stamp.clone())
         }
@@ -3184,14 +3504,13 @@ pub fn Replica.prune_gc_summaries(mut r: Replica) -> Result<u64, str> {
     .Ok(pruned_summaries)
 }
 
-// prune_gc_summaries() with its safety assumption enforced: the
-// closed-membership guard must be on, so no non-member operation
-// can reach apply() and resurrect a pruned key. A Byzantine
-// *member* minting a stale stamp under a fresh id is still only
-// excluded by the honest-member proof condition inside
-// prune_gc_summaries() plus signed batches binding authorship --
-// a member who can write can always write a newer put anyway.
-// Prefer this over the legacy opt-in prune_gc_summaries().
+// prune_gc_summaries() with the closed-membership guard required
+// as well: non-member operations are rejected by author, and the
+// GC frontier watermark prune_gc_summaries() installs rejects
+// stale operations from members too. A member who can write can
+// always write a genuinely newer put anyway; that is a legitimate
+// post-delete write, not a resurrection. Prefer this form when
+// membership is closed.
 pub fn Replica.prune_gc_summaries_guarded(mut r: Replica) -> Result<u64, str> {
     if !r.membership_guard {
         return .Err("closed-membership guard is off; declare_members_closed() first so a stale non-member put cannot resurrect a pruned key")
@@ -3489,13 +3808,38 @@ priv struct StateWireV3 {
     forks: Vec<ForkWire>,
 }
 
-// v4 state payload: v3 plus membership epoch, the
-// closed-membership guard flag, and the dropped-conflict count,
-// so none of them silently resets across a restart (a guard that
-// turned itself off on load would re-open the resurrection
-// window it was enabled to close). Older binaries reject v4
-// payloads instead of silently dropping the new fields; v3/v2/v1
-// payloads still import with guard off and epoch 0.
+// v4 state payload (import only): v3 plus membership epoch, the
+// closed-membership guard flag, and the dropped-conflict count.
+@derive(std.Json)
+priv struct StateWireV4 {
+    v: u64,
+    node: str,
+    epoch: u64,
+    incarnation: str,
+    seq: u64,
+    lamport: u64,
+    clock: str,
+    online: bool,
+    ops: Vec<OpWire>,
+    outbox_ids: Vec<str>,
+    conflicts: Vec<ConflictWire>,
+    members: Vec<str>,
+    acks: Vec<AckWire>,
+    gc_stamps: Vec<GcStampWire>,
+    pruned_ranges: Vec<RangeWire>,
+    pruned: Vec<PrunedWire>,
+    forks: Vec<ForkWire>,
+    membership_epoch: u64,
+    membership_guard: bool,
+    conflicts_dropped: u64,
+}
+
+// v5 state payload: v4 plus the GC frontier watermark, its
+// lamport floor, and healed fork ids, so neither anti-resurrect
+// gate nor fork quarantine silently resets across a restart.
+// Older binaries reject v5 payloads instead of silently dropping
+// the new fields; v4/v3/v2/v1 payloads still import with an empty
+// watermark and no healed forks.
 @derive(std.Json)
 priv struct StateWire {
     v: u64,
@@ -3518,6 +3862,9 @@ priv struct StateWire {
     membership_epoch: u64,
     membership_guard: bool,
     conflicts_dropped: u64,
+    gc_frontier: str,
+    gc_lamport_floor: u64,
+    healed_forks: Vec<str>,
 }
 
 // Payload version peek: extra fields are ignored by JSON decode.
@@ -4112,7 +4459,7 @@ pub fn Replica.export_state(r: Replica) -> str {
         })
     }
     let payload = std.json.encode<StateWire>(StateWire {
-        v: 4,
+        v: 5,
         node: r.node.clone(),
         epoch: r.epoch,
         incarnation: r.incarnation.clone(),
@@ -4132,6 +4479,9 @@ pub fn Replica.export_state(r: Replica) -> str {
         membership_epoch: r.membership_epoch,
         membership_guard: r.membership_guard,
         conflicts_dropped: r.conflicts_dropped,
+        gc_frontier: r.gc_frontier.encode(),
+        gc_lamport_floor: r.gc_lamport_floor,
+        healed_forks: r.healed_forks.clone(),
     })
     std.json.encode<StateEnvelopeWire>(StateEnvelopeWire {
         v: 2,
@@ -4284,6 +4634,9 @@ priv fn Replica.import_state_v2(envelope: StateEnvelopeWire) -> Result<Replica, 
             membership_epoch: 0,
             membership_guard: false,
             conflicts_dropped: 0,
+            gc_frontier: "",
+            gc_lamport_floor: 0,
+            healed_forks: Vec.new<str>(),
         })
     }
     if peek.v == 3 {
@@ -4309,9 +4662,40 @@ priv fn Replica.import_state_v2(envelope: StateEnvelopeWire) -> Result<Replica, 
             membership_epoch: 0,
             membership_guard: false,
             conflicts_dropped: 0,
+            gc_frontier: "",
+            gc_lamport_floor: 0,
+            healed_forks: Vec.new<str>(),
         })
     }
-    if peek.v != 4 {
+    if peek.v == 4 {
+        let old = try { std.json.decode<StateWireV4>(envelope.state)? } catch { _ => return .Err("state payload is not valid sync JSON") }
+        return Replica.import_state_payload(StateWire {
+            v: 4,
+            node: old.node,
+            epoch: old.epoch,
+            incarnation: old.incarnation,
+            seq: old.seq,
+            lamport: old.lamport,
+            clock: old.clock,
+            online: old.online,
+            ops: old.ops,
+            outbox_ids: old.outbox_ids,
+            conflicts: old.conflicts,
+            members: old.members,
+            acks: old.acks,
+            gc_stamps: old.gc_stamps,
+            pruned_ranges: old.pruned_ranges,
+            pruned: old.pruned,
+            forks: old.forks,
+            membership_epoch: old.membership_epoch,
+            membership_guard: old.membership_guard,
+            conflicts_dropped: old.conflicts_dropped,
+            gc_frontier: "",
+            gc_lamport_floor: 0,
+            healed_forks: Vec.new<str>(),
+        })
+    }
+    if peek.v != 5 {
         return .Err("unsupported state payload version: ${peek.v}")
     }
     let wire = try { std.json.decode<StateWire>(envelope.state)? } catch { _ => return .Err("state payload is not valid sync JSON") }
@@ -4349,6 +4733,23 @@ priv fn Replica.import_state_payload(wire: StateWire) -> Result<Replica, str> {
     if wire.membership_epoch > max_lamport()
         || wire.conflicts_dropped > max_lamport() {
         return .Err("state membership/conflict counters too large")
+    }
+    if wire.healed_forks.len() > 1024
+        || wire.gc_lamport_floor > wire.lamport {
+        return .Err("state gc watermark / healed forks out of bounds")
+    }
+    let gc_frontier_decoded = VectorClock.decode(wire.gc_frontier)
+    if gc_frontier_decoded is .Err(_) {
+        return .Err("bad gc frontier in state: ${wire.gc_frontier}")
+    }
+    let gc_frontier_clock = match gc_frontier_decoded {
+        .Ok(c) => c,
+        .Err(_) => VectorClock.new(),
+    }
+    if gc_frontier_clock.encode() != wire.gc_frontier
+        || (wire.gc_lamport_floor > 0 && gc_frontier_clock.entries.is_empty())
+        || (wire.gc_lamport_floor == 0 && !gc_frontier_clock.entries.is_empty()) {
+        return .Err("gc frontier watermark in state is inconsistent")
     }
     if wire.membership_guard && wire.members.is_empty() {
         // A guard with no membership would reject every remote
@@ -4630,6 +5031,31 @@ priv fn Replica.import_state_payload(wire: StateWire) -> Result<Replica, str> {
             return .Err("duplicate fork record in state for: ${f.op_id}")
         }
     }
+    // Healed fork ids must name evidenced forks actually held;
+    // a crafted state cannot pre-heal (un-quarantine) an author.
+    let healed_seen = std.Set.new<str>()
+    for id in wire.healed_forks {
+        if parse_op_id(id) is .None || !healed_seen.insert(id.clone()) {
+            return .Err("bad healed fork id in state: ${id}")
+        }
+        let evidenced = false
+        for f in r.fork_log {
+            if f.op_id == id { evidenced = true }
+        }
+        if !evidenced {
+            return .Err("healed fork id in state has no fork evidence: ${id}")
+        }
+        r.healed_forks.push(id.clone())
+    }
+    // The watermark never exceeds holdings: at prune time it was
+    // at most the local frontier, and frontiers only advance.
+    for e in gc_frontier_clock.entries {
+        if e.count > r.clock.get(e.node) {
+            return .Err("gc frontier in state exceeds derived frontier for ${e.node}")
+        }
+    }
+    r.gc_frontier = gc_frontier_clock
+    r.gc_lamport_floor = wire.gc_lamport_floor
     if !wire.members.is_empty() {
         let declared = r.declare_members(wire.members)
         if declared is .Err(_) {
